@@ -1,4 +1,4 @@
-"""Steps 0-5 against the R package's fixture (master b999a01): equal, or the influence matrix within INFMAT_RTOL"""
+"""Steps 0-5 against the R package's fixture (handwritten b999a01): equal, or the influence matrix within INFMAT_RTOL"""
 import os
 
 import numpy as np

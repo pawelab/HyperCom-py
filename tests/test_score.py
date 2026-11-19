@@ -39,7 +39,7 @@ def test_scores_vs_r_woodbury(fixture_steps, name):
 
 
 @pytest.mark.parametrize("name", ["network", "single", "complex", "triple", "same"])
-def test_kernel_vs_master_on_master_infmat(fixture_steps, name):
+def test_kernel_vs_handwritten_on_handwritten_infmat(fixture_steps, name):
     F, rows, cols = read_dense(os.path.join(FIXTURE, "infMat"))
     want = read_table(os.path.join(FIXTURE, f"scores_{name}.csv")).set_index("cell")
     ligand, receptors = pair_of(name)

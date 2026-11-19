@@ -2,8 +2,8 @@
 
     python scripts/verify_bundled.py <reference/py/full> <threads> <backend> <outfile.csv>
 
-References: master b999a01's goldens (steps 0-5, priorities, p-values) and R's woodbury build (cell scores, which keep exact ties
-that master's lu breaks). R's background pairs (set.seed(1)) are passed in, so p and p_adj must be equal; the port's own seeded
+References: handwritten b999a01's goldens (steps 0-5, priorities, p-values) and R's woodbury build (cell scores, which keep exact ties
+that handwritten's lu breaks). R's background pairs (set.seed(1)) are passed in, so p and p_adj must be equal; the port's own seeded
 draws (seeds 1-5) must agree with R's seed 1 like R's seeds 2-6 do: their agreement (mean |p| difference, share of
 p_adj < 0.05 calls that differ) must not differ by a two-sided Mann-Whitney test at 0.05 (code/export_py_seed_spread.R).
 """
@@ -102,7 +102,7 @@ def verify(ref, threads, backend):
 
     infMat, s = timed(hypercom.generate_infMat, adj, outfile=None)
     F, _, _ = conftest.read_dense(os.path.join(ref, "infMat"))
-    check(rows, "4 infMat (woodbury) max rel vs master lu", conftest.max_rel(infMat.to_dense(), F), conftest.INFMAT_RTOL, s)
+    check(rows, "4 infMat (woodbury) max rel vs handwritten lu", conftest.max_rel(infMat.to_dense(), F), conftest.INFMAT_RTOL, s)
 
     metadata, s = timed(hypercom.generate_metadata, infMat, adata.obs, sample="sample", group="condition", outfile=None)
     want = conftest.read_table(os.path.join(ref, "5.metadata.csv"))
@@ -118,18 +118,18 @@ def verify(ref, threads, backend):
         check(rows, f"scores {name} max abs vs R woodbury", worst, conftest.SCORE_ATOL, s)
         rho = scipy.stats.spearmanr(got["hypercom"], want["hypercom"].astype(float)).statistic
         check(rows, f"scores {name} hypercom 1 - spearman", 1 - rho, 1e-4)
-        master = conftest.read_table(os.path.join(ref, f"scores_{name}.csv")).set_index("cell").loc[got.index]
-        worst = max(conftest.max_abs(got[c], master[c].astype(float)) for c in ["sender", "receiver"])
-        rows.append({"check": f"scores {name} max abs vs master lu (info)", "value": worst, "limit": np.inf, "ok": True,
+        handwritten = conftest.read_table(os.path.join(ref, f"scores_{name}.csv")).set_index("cell").loc[got.index]
+        worst = max(conftest.max_abs(got[c], handwritten[c].astype(float)) for c in ["sender", "receiver"])
+        rows.append({"check": f"scores {name} max abs vs handwritten lu (info)", "value": worst, "limit": np.inf, "ok": True,
                      "seconds": np.nan})
-        print(f"scores {name} max abs vs master lu (info): {worst:.3g}")
+        print(f"scores {name} max abs vs handwritten lu (info): {worst:.3g}")
 
     background = conftest.read_table(os.path.join(ref, "background_seed1.csv"))
     priority, s = timed(hypercom.prioritize_lr, lrs, adj, infMat, metadata, weights=[1, 0.5], significance=True,
                         background=background, outdir=None, threads=threads, backend=backend, verbose=False)
     for w in ["1", "0.5"]:
         want = conftest.read_table(os.path.join(ref, f"priority.{w}.csv"))
-        g, m = compare_priority(rows, f"6 priority w={w} vs master", priority[w], want)
+        g, m = compare_priority(rows, f"6 priority w={w} vs handwritten", priority[w], want)
         check(rows, f"6 p w={w} differ", int(np.sum(g["p"].to_numpy() != m["p"].astype(float).to_numpy())), 0, s if w == "1" else np.nan)
         check(rows, f"6 p_adj w={w} max rel", conftest.max_rel(g["p_adj"], m["p.adj"].astype(float)), 1e-14)
         want = conftest.read_table(os.path.join(ref, f"woodbury_priority.{w}.csv"))

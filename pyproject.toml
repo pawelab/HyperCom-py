@@ -1,0 +1,27 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "hypercom"
+version = "0.1.0.dev0"
+description = "Cell-resolved cell-cell communication from a hypergraph of ligand-receptor expression (Python port of the HyperCom R package)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{name = "Justin Moy"}, {name = "Pawel Przytycki"}]
+dependencies = ["numpy>=1.24", "scipy>=1.10", "pandas>=2.0", "numba>=0.58", "anndata>=0.9"]
+
+[project.optional-dependencies]
+gpu = ["cupy-cuda12x>=13"]
+test = ["pytest"]
+
+[project.urls]
+Homepage = "https://github.com/pawelab/HyperCom"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/hypercom"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

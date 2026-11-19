@@ -1,0 +1,161 @@
+"""Pipeline steps 2-3: hyperedges, and the adjacency matrix of the hypergraph kept as its incidence"""
+import numpy as np
+import pandas as pd
+import scipy.sparse
+
+from hypercom import utils
+
+
+def generate_hyperedges(counts, lrs, outfile="2.hyperedges.csv"):
+    """Generate a table of hyperedges
+
+    `generate_hyperedges` returns a dataframe of hyperedges
+
+    This function takes filtered counts and a table of ligand-receptor interactions and returns a table of hyperedges: one per
+    ligand-receptor interaction (its genes) and one per gene (the gene and the cells that express it). Cells are nodes named by
+    the cell names of counts, so they must be unique (prefix barcodes with their sample when merging samples).
+
+    Args:
+        counts: An AnnData from filter_counts
+        lrs: A dataframe of ligand-receptor interactions from generate_lrs_table
+        outfile: A string naming the output file, or None to write none
+    Returns:
+        A dataframe with one row per node of each hyperedge: columns edge (an interaction or a gene), node (a gene or cell in it)
+        and weight (1)
+    """
+    cells = np.asarray(counts.obs_names.astype(str))
+    dup_cells = pd.unique(cells[pd.Index(cells).duplicated()])
+    if len(dup_cells) > 0:
+        raise ValueError("cell names used by several cells of counts (prefix them with their sample): " + ", ".join(dup_cells[:10]))
+    genes = np.asarray(counts.var_names.astype(str))
+
+    lr = lrs.iloc[:, 1:].to_numpy(dtype=object)
+    lr_edge = np.repeat(lrs.iloc[:, 0].astype(str).to_numpy(), lr.shape[1])
+    lr_node = lr.ravel()
+    has_node = pd.notna(lr_node)
+    lr_edges = pd.DataFrame({"edge": lr_edge[has_node], "node": lr_node[has_node].astype(str)}).drop_duplicates()
+
+    gene_edges = pd.DataFrame({"edge": genes, "node": genes})
+
+    X = counts.X.tocsr()
+    X.sort_indices()
+    expressed = (X.data != 0) & ~np.isnan(X.data)
+    cell_idx = np.repeat(np.arange(X.shape[0]), np.diff(X.indptr))
+    exp_edges = pd.DataFrame({"edge": genes[X.indices[expressed]], "node": cells[cell_idx[expressed]]})
+
+    edges = pd.concat([lr_edges, gene_edges, exp_edges], ignore_index=True)
+    edges["weight"] = 1
+
+    if outfile is not None:
+        utils.check_outfile(outfile)
+        edges.to_csv(outfile, index=False)
+    return edges
+
+
+def hyperedge_incidence(hyperedges):
+    """Count how often each node is in each hyperedge
+
+    `hyperedge_incidence` returns the node x hyperedge incidence counts of the nodes that share a hyperedge with another node
+
+    This function takes a dataframe of hyperedges and returns how often each node is in each hyperedge, for the hyperedges with at
+    least two distinct nodes (the only ones that add to the adjacency) and the nodes in one of them. Nodes are sorted by name in
+    code-point order (the C locale), hyperedges kept in order of appearance.
+
+    Args:
+        hyperedges: A dataframe of hyperedges with columns named edge and node
+    Returns:
+        A tuple of the sparse node x hyperedge CSR matrix of counts, the node names and the hyperedge names
+    """
+    if "node" not in hyperedges.columns or "edge" not in hyperedges.columns:
+        raise ValueError("hyperedges must have columns named node and edge")
+    found = hyperedges["node"].notna() & hyperedges["edge"].notna()
+    node = hyperedges.loc[found, "node"].astype(str).to_numpy()
+    edge = hyperedges.loc[found, "edge"].astype(str).to_numpy()
+    nodes = np.array(sorted(set(node)), dtype=object)
+    edges = pd.unique(edge)
+    node_idx = pd.Index(nodes).get_indexer(node)
+    edge_idx = pd.Index(edges).get_indexer(edge)
+
+    H = scipy.sparse.csc_matrix((np.ones(len(node)), (node_idx, edge_idx)), shape=(len(nodes), len(edges)))
+    H.sum_duplicates()
+    keep_edges = np.flatnonzero(np.diff(H.indptr) >= 2)
+    H = H[:, keep_edges].tocsr()
+    keep_nodes = np.flatnonzero(np.asarray(H.sum(axis=1)).ravel() > 0)
+    H = H[keep_nodes, :]
+    H.sort_indices()
+
+    return H, nodes[keep_nodes].astype(str), edges[keep_edges].astype(str)
+
+
+class Adjacency:
+    """Adjacency matrix of a hypergraph, stored as its incidence
+
+    The adjacency matrix is H H' with the diagonal set to zero, H the node x hyperedge incidence counts. Each entry is the number
+    of hyperedges two nodes share. `block(rows, cols)` makes a dense block, `to_dense()` the whole matrix (nodes squared doubles).
+    """
+
+    def __init__(self, H, nodes, edges):
+        self.H = H.tocsr()
+        self.nodes = np.asarray(nodes, dtype=str)
+        self.edges = np.asarray(edges, dtype=str)
+
+    @property
+    def shape(self):
+        return (len(self.nodes), len(self.nodes))
+
+    def __repr__(self):
+        return f"HyperCom adjacency matrix of {len(self.nodes)} nodes, stored as their incidence in {len(self.edges)} hyperedges"
+
+    def positions(self, names):
+        return utils.node_positions(list(names), self.nodes)
+
+    def block(self, rows, cols):
+        rows = np.asarray(rows)
+        cols = np.asarray(cols)
+        A = (self.H[rows] @ self.H[cols].T).toarray()
+        same = rows[:, None] == cols[None, :]
+        A[same] = 0
+
+        return A
+
+    def to_dense(self):
+        idx = np.arange(len(self.nodes))
+
+        return self.block(idx, idx)
+
+    def save(self, outfile):
+        utils.check_outfile(outfile)
+        np.savez(outfile, kind="adjacency", data=self.H.data, indices=self.H.indices, indptr=self.H.indptr,
+                 shape=np.array(self.H.shape), nodes=self.nodes, edges=self.edges)
+
+        return None
+
+
+def generate_adjacency_matrix(hyperedges, outfile="3.adj.npz"):
+    """Generate adjacency matrix of hypergraph
+
+    `generate_adjacency_matrix` returns the adjacency matrix of the hypergraph
+
+    This function takes a dataframe of hyperedges and returns its adjacency matrix: each entry is the number of hyperedges two
+    nodes share, and the diagonal is zero. Nodes are ordered by name in code-point order (R's C locale), so the order does not
+    depend on the locale. Nodes that share no hyperedge with another node are dropped. The node x node matrix is not stored:
+    memory grows with the hyperedge table, not the number of nodes squared.
+
+    Args:
+        hyperedges: A dataframe of hyperedges from generate_hyperedges, with columns edge and node
+        outfile: A string naming the output file (npz), or None to write none
+    Returns:
+        An Adjacency holding H, the sparse node x hyperedge incidence counts
+    """
+    adj = Adjacency(*hyperedge_incidence(hyperedges))
+
+    if outfile is not None:
+        adj.save(outfile)
+    return adj
+
+
+def load_adjacency(path):
+    f = np.load(path)
+    H = scipy.sparse.csr_matrix((f["data"], f["indices"], f["indptr"]), shape=tuple(f["shape"]))
+
+    return Adjacency(H, f["nodes"], f["edges"])

@@ -351,7 +351,7 @@ def pair_terms(lrs, run, cached=None, bounds=False, label="real", verbose=False)
         layout = run.grid_layout()
         if bounds:
             from hypercom import screen
-            sb = screen.screen_grids(run.inf_mat, layout, [g[0] for g in grids], [g[1] for g in grids], run.threads)
+            sb = screen.screen_grids(run.inf_mat, layout, [g[0] for g in grids], [g[1] for g in grids], run.threads, run.backend)
         else:
             sender, receiver = score.score_grids(run.inf_mat, layout, [g[0] for g in grids], [g[1] for g in grids], run.threads,
                                                  run.backend)

@@ -1,8 +1,8 @@
 """The grid kernels' memory: the run's budget, the estimate of exact scoring and memory mode, and the choice between them
 
-As the R package's R/kernel.R, with the port's exact kernel: exact scoring needs about EXACT_BYTES (24) bytes per within-sample cell
-pair (R: 16; measured 4.68 GiB peak on 1.56e8 pairs), memory mode (log-domain keys in tiles, 3 passes) about 5 bytes; each estimate
-is raised by 10% and 1 GiB for the rest of the run.
+As the R package's R/kernel.R: exact scoring needs about EXACT_BYTES (18) bytes per within-sample cell pair (the block of F 8, the
+bucket id 2, the key slot 6, as R's 16, plus the port's buffers: measured 4.13 GiB peak on 1.56e8 pairs), memory mode (log-domain
+keys in tiles, 1-3 passes) 5-11 bytes; each estimate is raised by 10% and 1 GiB for the rest of the run.
 """
 import os
 
@@ -12,16 +12,18 @@ import psutil
 MEMORY_PASSES = 3
 PASS_SLACK_DIV = 8
 PASS_SLACK_MAX = 1 << 26
+PASS_MARGIN = 1.1
 KEY_BITS = 44
-EXACT_BYTES = 24
+EXACT_BYTES = 18
 
 
 class Kernel:
-    """The grid kernels of a run: type ("exact" or "memory"), the bytes they need, and the memory-mode tiles once made"""
+    """The grid kernels of a run: type ("exact" or "memory"), the bytes they need, memory mode's passes and its tiles once made"""
 
     def __init__(self, type, need):
         self.type = type
         self.need = need
+        self.passes = MEMORY_PASSES
         self.lam = None
 
 
@@ -130,6 +132,25 @@ def kernel_memory(K):
     return {"exact": 1.1 * EXACT_BYTES * K + 2.0 ** 30, "memory": 1.1 * memory + 2.0 ** 30}
 
 
+def memory_mode_bytes(K, passes):
+    """Memory mode's peak in `passes` ranges of buckets: the tiles' 3 bytes per pair plus 6-byte key slots for a passes-th of the pairs
+    and slack (one pass: every pair, and its 2-byte bucket id), raised by 10% and 1 GiB as kernel_memory raises it"""
+    K = float(K)
+    keys = 8 * K if passes == 1 else 6 * (K / passes + min(K / (PASS_SLACK_DIV * passes), PASS_SLACK_MAX))
+
+    return 1.1 * (3 * K + keys) + 2.0 ** 30
+
+
+def memory_passes(K, budget):
+    """The fewest passes (1 to MEMORY_PASSES) whose memory mode fits the budget with PASS_MARGIN to spare: fewer passes score faster,
+    the same results"""
+    for passes in range(1, MEMORY_PASSES):
+        if PASS_MARGIN * memory_mode_bytes(K, passes) <= budget:
+            return passes
+
+    return MEMORY_PASSES
+
+
 def format_gb(nbytes, digits=3):
     v = float(f"{nbytes / 1e9:.{digits}g}")
     text = f"{int(v):,}" if v == int(v) and abs(v) >= 1 else f"{v:,}"
@@ -193,6 +214,8 @@ def choose_kernel(inf_mat, metadata, memory_gb=None, verbose=False):
     if kernel.type == "memory":
         from hypercom import f2
         f2.check_connected(inf_mat, need["exact"])
+        kernel.passes = memory_passes(K, memory_budget(memory_gb))
+        kernel.need = memory_mode_bytes(K, kernel.passes)
     if verbose:
         print(f"Scoring needs at most about {format_gb(kernel.need)} of memory"
               + (f" (memory mode; exact scoring would need {format_gb(need['exact'])})" if kernel.type == "memory" else ""))

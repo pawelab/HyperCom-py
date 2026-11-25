@@ -141,7 +141,7 @@ def prioritize_lr(lrs: pd.DataFrame, adj, inf_mat, metadata: pd.DataFrame, *, we
         verbose: Whether to print progress
         outdir: A directory for the files priority.<weight>.csv (and the cache), or None to write no files
         background: A dataframe of background pairs with the columns of lrs to use instead of drawing them (e.g. R's), or None
-        backend: "auto" (GPU when CuPy finds one), "cpu" or "gpu"; memory mode and screening run on the CPU
+        backend: "auto" (GPU when CuPy finds one), "cpu" or "gpu"
     Returns:
         A dict of dataframes keyed by weight, each the pairs of lrs ordered by decreasing priority: the columns of lrs, priority,
         and with significance p and p_adj

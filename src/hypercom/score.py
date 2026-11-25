@@ -29,6 +29,7 @@ class GridLayout:
         self.sample_codes = sample_codes
         self.blocks = None
         self.lam = None
+        self.passes = None
         self.work = None
         self.order = None
         self.gpu = None
@@ -101,6 +102,7 @@ def make_layout(inf_mat, metadata, threads=1, kern=None):
         if kern.lam is None:
             kern.lam = f2.lambda_blocks(inf_mat, layout, threads)
         layout.lam = kern.lam
+        layout.passes = kern.passes
         return layout
 
     blocks = np.empty(layout.total, dtype=np.float64)
@@ -169,14 +171,14 @@ def score_grids(inf_mat, layout, ligands, receptors, threads=1, backend="cpu"):
         ligands: A list of strings of ligand names, None for the network score
         receptors: A list of strings of receptor subunit names, None for the network score
         threads: An integer number of threads
-        backend: A string, "cpu" or "gpu" (memory mode runs on the CPU)
+        backend: A string, "cpu" or "gpu"
     Returns:
         A tuple of two float64 cell x pair arrays, sender and receiver, rows in metadata cell order
     """
     A, B, lig, rec = grid_inputs(inf_mat, layout, ligands, receptors)
     if layout.lam is not None:
         from hypercom import f2
-        sender, receiver = f2.score_grids_lambda(layout, A, B, lig, rec, threads)
+        sender, receiver = f2.score_grids_lambda(layout, A, B, lig, rec, threads, backend)
     elif backend == "gpu":
         from hypercom import kernel_gpu
         sender, receiver = kernel_gpu.score_grids_gpu(layout, A, B, lig, rec, threads)

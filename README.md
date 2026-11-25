@@ -34,13 +34,13 @@ sc.pl.umap(adata, color="thbs1_sdc4_hypercom")       # needs a UMAP in adata
 | `significance`, `seed` | `False`, `None` | p-values from 1000 background pairs |
 | `exact_priority` | `False` | with p-values, score every pair fully (default: screened, same p-values and order, priorities ~1e-9) |
 | `threads` | one per physical core | results do not depend on it |
-| `memory_gb` | 90% of RAM | above it, big samples are scored in memory mode (~5.5 B per cell pair, ~1e-11 from exact) |
+| `memory_gb` | 90% of RAM | above it, big samples are scored in memory mode (5.5-11 B per cell pair, ~1e-11 from exact) |
 | `resume` | `True` | a stopped run continues from `outdir/6.priority/cache` when run again |
 | `prioritize` | `True` | `False` stops after the influence matrix, for `res.score(...)` on chosen pairs |
-| `backend` | `"auto"` | `"gpu"` (NVIDIA, `pip install hypercom[gpu]`) scores exact grids on the GPU; screening and memory mode run on the CPU |
+| `backend` | `"auto"` | `"gpu"` (NVIDIA, `pip install hypercom[gpu]`): scoring, screening and memory mode on the GPU, same results |
 
 Time and memory grow with the square of the cells per sample: 1,000 cells take seconds; 20,000 cells in samples of 10k/6.7k/3.3k
-about 2 min on 16 threads (exact scoring needs ~24 bytes per pair of cells in the same sample).
+about 1 min on 16 threads, as R, or 15 s on a GPU (exact scoring needs ~18 bytes per pair of cells in the same sample; R 16).
 
 ## Steps
 
@@ -63,5 +63,4 @@ dataframe and a metadata dataframe (both optional beyond counts).
 
 Differences: the background pairs of the p-values come from numpy's random numbers, so with the same `seed` the p-values differ
 from R's by sampling only (pass R's pairs as `prioritize_lr(..., background=)` to get R's exactly). A stopped R run cannot be resumed
-in Python or the reverse. Exact scoring uses ~24 bytes per pair of cells (R: 16), so the port switches to memory mode a little
-earlier.
+in Python or the reverse.

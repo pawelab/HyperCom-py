@@ -7,10 +7,10 @@ of F), A = fix(ln a), B' = fix(ln b - ln D), Λ = -(ln(F[i, j] / D[j]) + ln(F[j,
 offsets from a per-block base in 8 x 8 tiles of each block's upper triangle (about 3 B per within-sample cell pair). Only the
 diagonal is skipped. Scores are within ~1e-11 of the exact kernel's, and equal to R's memory mode.
 
-Ranking: entries go to the value buckets of a key sample (buckets.make_buckets); buckets are cut into PASSES ranges of about equal
-entries, and each range's keys are placed with their entries' positions, each bucket radix-sorted and walked: an entry's min rank is
-the position of the first key equal to its own (the same integer rank sums at any number of passes). Memory: the tiles (3 B per
-within-sample cell pair) plus 12 B per key of one range, a sixth of them (~2.25 B per pair, as R's 6-byte keys over 3 passes).
+Ranking: the big-grid kernel (kernel_big) on these keys, in ranges of buckets one after the other, each entry's bucket recomputed
+at each pass (the same integer rank sums at any number of passes): as few passes as the memory budget allows (kernel.memory_passes),
+at most 3 as R. Memory: the tiles (3 B per within-sample cell pair) plus 6-byte key slots for a passes-th of the pairs (one pass:
+every pair and its 2-byte bucket id).
 """
 import numba
 import numpy as np
@@ -22,6 +22,7 @@ from numba.extending import intrinsic
 
 from hypercom import buckets
 from hypercom import kernel
+from hypercom import kernel_big
 from hypercom import kernel_cpu
 from hypercom import screen_cpu
 
@@ -31,7 +32,7 @@ TILE_BYTES = 6 * TILE * TILE
 SLACK = 8
 PANEL = 256
 MARGIN = 1 << 20
-PASSES = 6
+PASSES = kernel.MEMORY_PASSES
 LN2 = 0xB17217F7D1CF79AC
 SIGN = np.uint64(1 << 63)
 U64 = np.uint64
@@ -296,191 +297,52 @@ def grid_keys(lam, row_sample, a, b, net, sh, base, lD52, kD, c1, c2):
             c2[k] = round_shift(fixlog52(b[k]) - lD52[k], sh) + base[blk]
 
 
-@numba.njit(cache=True, error_model="numpy")
-def lam_key(buf, toff, starts, blk, ii, jj, c1, c2, sgn):
-    st = starts[blk]
-    v = c1[st + ii] + c2[st + jj] + sgn * tile_value(buf, toff[blk], ii, jj)
-    return U64(v) ^ SIGN
-
-
-@numba.njit(cache=True, error_model="numpy")
-def lam_sample_one(buf, toff, sizes, starts, c1, c2, sgn, step, sfirst, k):
-    blk = np.searchsorted(sfirst, k, side="right") - 1
-    s = sizes[blk]
-    q = (k - sfirst[blk]) * step
-    jj = q // s
-    ii = q - jj * s
-    if ii == jj:
-        return U64(0)
-    return lam_key(buf, toff, starts, blk, ii, jj, c1, c2, sgn)
-
-
-@numba.njit(cache=True, error_model="numpy")
-def lam_count_rows(buf, toff, sizes, starts, row_sample, c1, c2, sgn, r0, r1, lo, cshift, mask, ncoarse, cell_base, cell_shift, nb,
-                   ids, cnt, store_ids, offsets):
-    for cell in range(r0, r1):
-        blk = row_sample[cell]
-        s = sizes[blk]
-        ii = cell - starts[blk]
-        base = offsets[blk] + ii * s
-        for jj in range(s):
-            if ii == jj:
-                if store_ids:
-                    ids[base + jj] = buckets.SKIP
-                continue
-            d = buckets.locate(lam_key(buf, toff, starts, blk, ii, jj, c1, c2, sgn), lo, cshift, mask, ncoarse, cell_base, cell_shift,
-                                  nb)
-            cnt[d] += 1
-            if store_ids:
-                ids[base + jj] = d
-
-
-@numba.njit(parallel=True, cache=True, error_model="numpy")
-def lam_buckets(buf, toff, sizes, starts, row_sample, c1, c2, sgn, step, nchunks, cell_base, cell_shift, ids, cnt, store_ids, offsets,
-                nb_target):
-    """Sample the keys, make the bucket table and count each chunk's entries per bucket (ids stored for screening)"""
-    n = len(row_sample)
-    sfirst = buckets.sample_count(sizes, step)
-    ns = sfirst[-1]
-    skeys = np.empty(ns + 1, dtype=np.uint64)
-    for ch in numba.prange(nchunks):
-        for k in range(ns * ch // nchunks, ns * (ch + 1) // nchunks):
-            skeys[k] = lam_sample_one(buf, toff, sizes, starts, c1, c2, sgn, step, sfirst, k)
-    lo, cshift, mask, ncoarse, nb = buckets.make_buckets(skeys, ns, cell_base, cell_shift, nb_target, buckets.IDS_MAX)
-    for ch in numba.prange(nchunks):
-        cnt[ch, :nb + 2] = 0
-        lam_count_rows(buf, toff, sizes, starts, row_sample, c1, c2, sgn, n * ch // nchunks, n * (ch + 1) // nchunks, lo, cshift, mask,
-                       ncoarse, cell_base, cell_shift, nb, ids, cnt[ch], store_ids, offsets)
-
-    return lo, cshift, mask, ncoarse, nb
-
-
-@numba.njit(parallel=True, cache=True, error_model="numpy")
-def lam_rank_range(buf, toff, sizes, starts, offsets, row_sample, c1, c2, sgn, nchunks, lo, cshift, mask, ncoarse, cell_base, cell_shift, nb,
-                   d0, d1, cnt, start, pool, idx, rs, cs):
-    """One pass: place the keys of buckets [d0, d1) with their entries' positions, sort each bucket and walk it, adding each entry's
-    min rank to its row and column (per chunk of threads: rs, cs)"""
-    n = len(row_sample)
-    p0 = start[d0]
-    m = d1 - d0
-    pos = np.empty((nchunks, m), dtype=np.int64)
-    for d in range(d0, d1):
-        x = start[d] - p0
-        for ch in range(nchunks):
-            pos[ch, d - d0] = x
-            x += cnt[ch, d]
-    for ch in numba.prange(nchunks):
-        for cell in range(n * ch // nchunks, n * (ch + 1) // nchunks):
-            blk = row_sample[cell]
-            s = sizes[blk]
-            ii = cell - starts[blk]
-            base = offsets[blk] + ii * s
-            for jj in range(s):
-                if ii == jj:
-                    continue
-                key = lam_key(buf, toff, starts, blk, ii, jj, c1, c2, sgn)
-                d = buckets.locate(key, lo, cshift, mask, ncoarse, cell_base, cell_shift, nb)
-                if d >= d0 and d < d1:
-                    q = pos[ch, d - d0]
-                    pool[q] = key
-                    idx[q] = base + jj
-                    pos[ch, d - d0] = q + 1
-    local = start[d0:d1 + 1] - p0
-    total = local[m]
-    for ch in numba.prange(nchunks):
-        a = np.searchsorted(local, total * ch // nchunks, side="right") - 1
-        b = np.searchsorted(local, total * (ch + 1) // nchunks, side="right") - 1 if ch < nchunks - 1 else m
-        a = 0 if ch == 0 else a
-        kernel_cpu.sort_pairs_radix(pool, idx, local, a, b)
-        kernel_cpu.walk_buckets(pool, idx, local, a, b, offsets, sizes, starts, rs[ch], cs[ch], p0)
-
-
-def score_grids_lambda(layout, A, B, lig, rec, threads):
-    """Score many grids in memory mode; sender and receiver cell x grid arrays in layout order"""
+def key_parts_of(layout):
+    """A function giving a grid's per-cell key parts c1, c2 (grid_keys) from net, a and b, for the layout's tiles"""
     lam = layout.lam
     n = layout.n
-    G = len(lig)
-    sender = np.empty((n, G))
-    receiver = np.empty((n, G))
-    if any(l >= 0 for l in lig):
-        check_tiles(A, B, lam.entries)
-    numba.set_num_threads(threads)
-    nchunks = max(1, min(threads, n))
     sh = 52 - lam.p
-    step = buckets.sample_step(layout.total)
-    cell_base = np.empty(1 << buckets.COARSE_BITS, dtype=np.uint64)
-    cell_shift = np.empty(1 << buckets.COARSE_BITS, dtype=np.uint64)
-    cnt = np.empty((nchunks, buckets.IDS_MAX + 2), dtype=np.int64)
-    ids = np.empty(1, dtype=np.uint16)
-    c1 = np.empty(n, dtype=np.int64)
-    c2 = np.empty(n, dtype=np.int64)
-    counts = (layout.sizes - 1)[layout.row_sample]
-    for g in range(G):
-        net = lig[g] < 0
-        a = np.ones(n) if net else np.ascontiguousarray(A[:, lig[g]])
-        b = np.ones(n) if net else np.ascontiguousarray(B[rec[g], :])
+
+    def key_parts(net, a, b):
+        c1 = np.empty(n, dtype=np.int64)
+        c2 = np.empty(n, dtype=np.int64)
         grid_keys(lam.bytes, layout.row_sample, a, b, net, sh, lam.base, lam.lD52, lam.kD, c1, c2)
-        sgn = -1 if net else 1
-        lo, cshift, mask, ncoarse, nb = lam_buckets(lam.bytes, lam.toff, layout.sizes, layout.starts, layout.row_sample, c1, c2, sgn,
-                                                    step, nchunks, cell_base, cell_shift, ids, cnt, False, layout.offsets,
-                                                    kernel_cpu.BIG_TARGET)
-        start = np.zeros(nb + 3, dtype=np.int64)
-        start[1:] = np.cumsum(cnt[:, :nb + 2].sum(axis=0))
-        K = int(start[-1])
-        rs = np.zeros((nchunks, n), dtype=np.int64)
-        cs = np.zeros((nchunks, n), dtype=np.int64)
-        cuts = np.searchsorted(start, [K * p // PASSES for p in range(1, PASSES)], side="left")
-        edges = np.unique(np.concatenate([[0], np.minimum(cuts, nb + 2), [nb + 2]]))
-        biggest = int(max(start[edges[k + 1]] - start[edges[k]] for k in range(len(edges) - 1)))
-        pool = np.empty(max(biggest, 1), dtype=np.uint64)
-        idx = np.empty(max(biggest, 1), dtype=np.uint32 if layout.total < 2 ** 32 else np.int64)
-        for k in range(len(edges) - 1):
-            d0, d1 = int(edges[k]), int(edges[k + 1])
-            if start[d1] > start[d0]:
-                lam_rank_range(lam.bytes, lam.toff, layout.sizes, layout.starts, layout.offsets, layout.row_sample, c1, c2, sgn, nchunks, lo,
-                               cshift, mask, ncoarse, cell_base, cell_shift, nb, d0, d1, cnt, start, pool, idx, rs, cs)
-        del pool, idx
-        row_sum = rs.sum(axis=0)
-        col_sum = cs
-        denom = np.float64(K - 1)
-        sender[:, g] = kernel_cpu.rank_mean(row_sum, counts, denom)
-        receiver[:, g] = kernel_cpu.rank_mean(col_sum.sum(axis=0), counts, denom)
+        return c1, c2
 
-    return sender, receiver
+    return key_parts
 
 
-def screen_lambda(layout, A, B, lig, rec, threads):
+def score_grids_lambda(layout, A, B, lig, rec, threads, backend="cpu"):
+    """Score many grids in memory mode; sender and receiver cell x grid arrays in layout order
+
+    The keys of each grid (grid_keys, then Λ's tiles) are ranked by the big-grid kernel in the layout's passes (kernel.memory_passes:
+    as few as the memory budget allows; PASSES when not set), or on the GPU (kernel_gpu)."""
+    if any(l >= 0 for l in lig):
+        check_tiles(A, B, layout.lam.entries)
+    if backend == "gpu":
+        from hypercom import kernel_gpu
+        return kernel_gpu.score_grids_gpu(layout, A, B, lig, rec, threads, key_parts_of(layout))
+    passes = PASSES if layout.passes is None else layout.passes
+    (row_sum, row_cnt, col_sum, col_cnt), K = kernel_big.rank_grids_lambda(layout, A, B, lig, rec, threads, passes, key_parts_of(layout))
+    denom = (K - 1).astype(np.float64)[:, None]
+
+    return kernel_cpu.rank_mean(row_sum, row_cnt, denom).T.copy(), kernel_cpu.rank_mean(col_sum, col_cnt, denom).T.copy()
+
+
+def screen_lambda(layout, A, B, lig, rec, threads, backend="cpu"):
     """Bound the sender and receiver scores of many grids in memory mode; four cell x grid arrays in layout order"""
-    lam = layout.lam
-    n = layout.n
-    G = len(lig)
-    check_tiles(A, B, lam.entries)
-    out = {k: np.empty((G, n)) for k in ["sender_lo", "sender_hi", "receiver_lo", "receiver_hi"]}
-    numba.set_num_threads(threads)
-    nchunks = max(1, min(threads, n))
-    sh = 52 - lam.p
-    step = buckets.sample_step(layout.total)
-    cell_base = np.empty(1 << buckets.COARSE_BITS, dtype=np.uint64)
-    cell_shift = np.empty(1 << buckets.COARSE_BITS, dtype=np.uint64)
-    cnt = np.empty((nchunks, buckets.IDS_MAX + 2), dtype=np.int64)
-    ids = np.empty(layout.total, dtype=np.uint16)
-    c1 = np.empty(n, dtype=np.int64)
-    c2 = np.empty(n, dtype=np.int64)
-    for g in range(G):
-        a = np.ascontiguousarray(A[:, lig[g]])
-        b = np.ascontiguousarray(B[rec[g], :])
-        grid_keys(lam.bytes, layout.row_sample, a, b, False, sh, lam.base, lam.lD52, lam.kD, c1, c2)
-        lo, cshift, mask, ncoarse, nb = lam_buckets(lam.bytes, lam.toff, layout.sizes, layout.starts, layout.row_sample, c1, c2, 1, step,
-                                                    nchunks, cell_base, cell_shift, ids, cnt, True, layout.offsets, buckets.NB_TARGET)
-        start = np.zeros(nb + 3, dtype=np.int64)
-        start[1:] = np.cumsum(cnt[:, :nb + 2].sum(axis=0))
-        denom = np.float64(start[nb + 2]) - 1.0
-        row_lo = np.empty(n, dtype=np.int64)
-        row_hi = np.empty(n, dtype=np.int64)
-        row_cnt = np.empty(n, dtype=np.int64)
-        col3 = np.zeros(3 * n, dtype=np.int64)
-        screen_cpu.sum_rows(layout.offsets, layout.sizes, layout.starts, layout.row_sample, ids, start, 0, n, row_lo, row_hi, row_cnt, col3)
-        screen_cpu.write_bounds(row_lo, row_hi, row_cnt, col3, layout.sizes, layout.row_sample, denom, out["sender_lo"][g],
-                                out["sender_hi"][g], out["receiver_lo"][g], out["receiver_hi"][g], 0, n)
+    check_tiles(A, B, layout.lam.entries)
+    key_parts = key_parts_of(layout)
+    if backend == "gpu":
+        from hypercom import kernel_gpu
+        return kernel_gpu.screen_grids_gpu(layout, A, B, lig, rec, threads, key_parts)
+    At = np.ascontiguousarray(A.T)
+    Bc = np.ascontiguousarray(B)
 
-    return {k: np.ascontiguousarray(v.T) for k, v in out.items()}
+    def sources(g):
+        c1, c2 = key_parts(False, At[lig[g]], Bc[rec[g]])
+        return kernel_big.KeySource(layout, c1=c1, c2=c2)
+
+    out = screen_cpu.screen_chunked(layout, sources, len(lig), threads)
+
+    return {k: np.ascontiguousarray(v.T) for k, v in zip(["sender_lo", "sender_hi", "receiver_lo", "receiver_hi"], out)}

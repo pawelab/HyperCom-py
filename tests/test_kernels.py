@@ -8,7 +8,9 @@ import pytest
 from hypercom import buckets
 from hypercom import f2
 from hypercom import kernel
+from hypercom import kernel_big
 from hypercom import kernel_cpu
+from hypercom import kernel_gpu
 from hypercom import score
 from hypercom import screen_cpu
 
@@ -114,14 +116,14 @@ def test_fixlog52_vs_high_precision():
     assert f2.fixlog52(1.0) == 0
 
 
-def test_memory_mode_ranks_vs_keys(fixture_steps, memory_gb, monkeypatch):
+def test_memory_mode_ranks_vs_keys(fixture_steps, memory_gb):
     """Memory mode ranks exactly by its integer keys, the same at any number of passes"""
     kern = kernel.choose_kernel(fixture_steps["inf_mat"], fixture_steps["metadata"], memory_gb)
     layout = score.make_layout(fixture_steps["inf_mat"], fixture_steps["metadata"], 2, kern)
     A, B, lig, rec = score.grid_inputs(fixture_steps["inf_mat"], layout, ["Thbs1", None], ["Sdc4", None])
     results = []
     for passes in [1, 2, 3, 5]:
-        monkeypatch.setattr(f2, "PASSES", passes)
+        layout.passes = passes
         results.append(f2.score_grids_lambda(layout, A, B, lig, rec, threads=2))
     for r in results[1:]:
         assert np.array_equal(r[0], results[0][0]) and np.array_equal(r[1], results[0][1])
@@ -164,3 +166,105 @@ def test_bucket_table_limits():
     keys = rng.integers(1, 2 ** 63, 100000, dtype=np.uint64) | np.uint64(1 << 63)
     lo, cshift, mask, ncoarse, nb = buckets.make_buckets(keys, len(keys), cell_base, cell_shift)
     assert nb <= buckets.IDS_MAX
+
+
+def big_sums(layout, A, B, lig, rec, threads):
+    G = len(lig)
+    sums = [np.zeros((G, layout.n), dtype=np.int64) for _ in range(4)]
+    K = np.zeros(G, dtype=np.int64)
+    layout.work = None
+    kernel_big.rank_grids_big(layout, A, B, lig, rec, threads, sums, K)
+    return sums, K
+
+
+@pytest.mark.parametrize("threads", [1, 3, 8])
+def test_big_kernel_vs_small(threads):
+    """The team kernel (kernel_big) gives the small-grid kernel's integer sums on grids with heavy ties (buckets above 2^12
+    entries), Inf, NaN, 0, tiny and huge values, and a sample of one cell"""
+    layout, A, B = crafted_layout(11, [420, 1, 260, 37], CHOICES[:5])
+    lig = np.array([0, 1, -1])
+    rec = np.array([1, 0, -1])
+    sums, K = big_sums(layout, A, B, lig, rec, threads)
+    layout.work = None
+    small, small_K = kernel_cpu.rank_grids(layout, A, B, lig, rec, 1)
+    assert np.array_equal(K, small_K)
+    assert all(np.array_equal(x, y) for x, y in zip(sums, small))
+
+
+def test_big_kernel_equal_width(monkeypatch):
+    """Equal-width buckets (when equal-count ones would be too many) give the same sums"""
+    layout, A, B = crafted_layout(12, [300, 120], CHOICES)
+    lig = np.array([0, -1])
+    rec = np.array([1, -1])
+    want = big_sums(layout, A, B, lig, rec, 4)
+    monkeypatch.setattr(kernel_big, "count_buckets", lambda *args: kernel_big.IDS_MAX + 1)
+    got = big_sums(layout, A, B, lig, rec, 4)
+    assert np.array_equal(want[1], got[1])
+    assert all(np.array_equal(x, y) for x, y in zip(want[0], got[0]))
+
+
+needs_gpu = pytest.mark.skipif(not kernel_gpu.gpu_available(), reason="no GPU")
+
+
+@needs_gpu
+def test_gpu_exact_and_screen_vs_cpu():
+    """The GPU's integer rank sums and screening bounds are the CPU's (ties, Inf, NaN, 0, tiny and huge values, a sample of one)"""
+    layout, A, B = crafted_layout(13, [300, 1, 180, 37], CHOICES)
+    lig = np.array([0, 1, -1])
+    rec = np.array([1, 0, -1])
+    cpu, cpu_K = kernel_cpu.rank_grids(layout, A, B, lig, rec, 3)
+    for permute in [True, False]:
+        gpu, gpu_K = kernel_gpu.rank_sums_gpu(layout, A, B, lig, rec, permute)
+        assert np.array_equal(cpu_K, gpu_K)
+        assert all(np.array_equal(x, y) for x, y in zip(cpu, gpu))
+    sb_cpu = screen_cpu.screen_blocks(layout, A, B, lig[:2], rec[:2], threads=3)
+    sb_gpu = kernel_gpu.screen_grids_gpu(layout, A, B, lig[:2], rec[:2], 3)
+    assert all(np.array_equal(sb_cpu[k], sb_gpu[k], equal_nan=True) for k in sb_cpu)
+
+
+@needs_gpu
+def test_gpu_memory_mode_vs_cpu(fixture_steps, memory_gb):
+    """Memory mode on the GPU gives the CPU's scores and bounds"""
+    kern = kernel.choose_kernel(fixture_steps["inf_mat"], fixture_steps["metadata"], memory_gb)
+    layout = score.make_layout(fixture_steps["inf_mat"], fixture_steps["metadata"], 2, kern)
+    A, B, lig, rec = score.grid_inputs(fixture_steps["inf_mat"], layout, ["Thbs1", "Tgfb1", None], ["Sdc4", "Tgfbr1", None])
+    cpu = f2.score_grids_lambda(layout, A, B, lig, rec, 2)
+    gpu = f2.score_grids_lambda(layout, A, B, lig, rec, 2, "gpu")
+    assert np.array_equal(cpu[0], gpu[0]) and np.array_equal(cpu[1], gpu[1])
+    sb_cpu = f2.screen_lambda(layout, A, B, lig[:2], rec[:2], 2)
+    sb_gpu = f2.screen_lambda(layout, A, B, lig[:2], rec[:2], 2, "gpu")
+    assert all(np.array_equal(sb_cpu[k], sb_gpu[k], equal_nan=True) for k in sb_cpu)
+
+
+def test_memory_passes():
+    """Memory mode takes as few passes as the budget allows, at most 3"""
+    K = 1e9
+    m = kernel.PASS_MARGIN
+    assert kernel.memory_passes(K, m * kernel.memory_mode_bytes(K, 1)) == 1
+    assert kernel.memory_passes(K, m * kernel.memory_mode_bytes(K, 2)) == 2
+    assert kernel.memory_passes(K, m * kernel.memory_mode_bytes(K, 2) - 1) == 3
+    assert kernel.memory_mode_bytes(K, 3) == kernel.kernel_memory(K)["memory"]
+
+
+def test_screen_chunked_vs_small(monkeypatch):
+    """Chunked screening (big grids) bounds equal the side-by-side path's, also when unsampled keys lie 1 below the sampled minimum,
+    below 2^63 (negative Q): bucket bounds must stay uint64 between the calls (as int64, key < lo compared as doubles failed)"""
+    for craft in [False, True]:
+        layout, A, B = crafted_layout(14, [400, 2, 120], CHOICES)
+        if craft:
+            layout.blocks[:] = -1.0
+            s = 400
+            F0 = layout.blocks[:s * s].reshape(s, s)
+            F0[1::2, :] = np.nextafter(-1.0, 0.0)
+            A[:] = 1.0
+            B[:] = 1.0
+            assert buckets.sample_step(layout.total) == 2
+        lig = np.array([0, 1])
+        rec = np.array([1, 0])
+        monkeypatch.setattr(screen_cpu, "ID_BUDGET", 1 << 40)
+        layout.work = None
+        small = screen_cpu.screen_blocks(layout, A, B, lig, rec, threads=3)
+        monkeypatch.setattr(screen_cpu, "ID_BUDGET", 1)
+        layout.work = None
+        chunked = screen_cpu.screen_blocks(layout, A, B, lig, rec, threads=3)
+        assert all(np.array_equal(small[k], chunked[k], equal_nan=True) for k in small)

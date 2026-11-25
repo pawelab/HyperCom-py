@@ -14,4 +14,10 @@ p_adj and order (priorities to the last bit, but for R's exp rounding 1 in ~2,00
 * **Screening** of background and real pairs with p-values (R's bucket table, so R's bounds and estimates): `exact_priority`.
 * **Memory mode** (log-domain integer keys in tiles, 3 passes) when exact scoring does not fit `memory_gb`.
 * **Resume**: `resume=True` keeps the pairs scored so far in `outdir/6.priority/cache`.
-* **Faster CPU kernel**: values bucketed from a key sample, buckets sorted, ranks by walking them (R's design).
+* **R's speed on the CPU**: R's team kernel for big grids (equal-count buckets, 2-byte bucket ids, 6-byte keys written with
+  non-temporal stores, buckets ranked in place in cache, sums in position order) in numba, chunks of equal entries taken
+  dynamically, idle threads sleeping (`OMP_WAIT_POLICY=PASSIVE` unless set): 20k cells exact 58 s (R 57-63 s, before 122 s), 18 bytes
+  per pair (R 16). Memory mode on the same kernel, in as few passes as `memory_gb` allows (1-3; 20k cells at 3 GB: 109 s, R 96 s,
+  before 312 s); screening in the same chunks.
+* **Full GPU backend**: exact scoring (keys sorted with their positions, ranks added from sorted order), screening and memory mode on
+  the GPU, the CPU's integer sums, so the same results: 20k cells exact 15 s, memory mode 25 s, with p-values 59 s.

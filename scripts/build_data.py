@@ -1,6 +1,6 @@
 """Build the package data of hypercom from the R package's data
 
-Run once after code/export_py_refs.R (project root): reads its data_raw folder and writes the lrdb tables and the example data
+Run after code/export_py_refs032.R (project root, data in reference/py/m032/data_raw): reads its data_raw folder and writes the lrdb tables and the example data
 into src/hypercom/data.
 
     python scripts/build_data.py <data_raw_dir>
@@ -25,11 +25,11 @@ def build_data(raw_dir, outdir):
 
     `build_data` writes the lrdb tables and the example data of the R package as package data
 
-    This function takes the folder written by export_py_refs.R and writes the CellChat lrdb tables as gzipped CSV and the
+    This function takes the folder written by export_py_refs032.R and writes the CellChat lrdb tables as gzipped CSV and the
     alexanian2021 example as a cell x gene sparse counts matrix (npz) and a metadata CSV.
 
     Args:
-        raw_dir: A string naming the folder written by export_py_refs.R
+        raw_dir: A string naming the folder written by export_py_refs032.R
         outdir: A string naming the package data folder
     Returns:
         None

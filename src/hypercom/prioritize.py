@@ -1,18 +1,24 @@
 """Pipeline step 6: priority scores of ligand-receptor pairs and their p-values"""
+from __future__ import annotations
+
 import os
-import time
 import warnings
+from collections.abc import Sequence
 
 import numpy as np
 import pandas as pd
 
+from hypercom import kernel
+from hypercom import metadata as metadata_step
+from hypercom import preprocess
 from hypercom import score
+from hypercom import terms as terms_step
 from hypercom import utils
 
-TERMS = ["frac", "pct_min", "max", "balance", "purity"]
+BACKGROUND_PAIRS = 1000
 
 
-def generate_background_lrs(lrs, metadata, count=1000, rng=None):
+def generate_background_lrs(lrs, metadata, count=BACKGROUND_PAIRS, rng=None):
     """Generate a background set of random gene interactions
 
     `generate_background_lrs` returns a dataframe of random gene interactions
@@ -24,12 +30,12 @@ def generate_background_lrs(lrs, metadata, count=1000, rng=None):
         lrs: A dataframe of ligand-receptor interactions from generate_lrs_table
         metadata: A dataframe from generate_metadata
         count: An integer number of interactions to generate
-        rng: A numpy random Generator
+        rng: A numpy random Generator, or None for a fresh one
     Returns:
         A dataframe of random gene interactions with the columns of lrs
     """
     rng = np.random.default_rng() if rng is None else rng
-    nodes = metadata["cell"].to_numpy()[(metadata["sample"] == "gene").to_numpy()]
+    nodes = metadata["cell"].to_numpy()[(metadata["sample"].astype(object) == "gene").to_numpy()]
     background = pd.DataFrame({lrs.columns[0]: ["background"] * count})
     for col in lrs.columns[1:]:
         background[col] = rng.choice(nodes, count, replace=True)
@@ -37,168 +43,8 @@ def generate_background_lrs(lrs, metadata, count=1000, rng=None):
     return background
 
 
-def gini_impurity(counts):
-    counts = np.asarray(counts, dtype=np.float64)
-    counts = counts[counts > 0]
-    total = counts.sum()
-    if total == 0:
-        return 0.0
-
-    return float(np.sum((counts / total) * (1 - counts / total)))
-
-
-def group_purity(groups, gini_max):
-    if gini_max <= 0:
-        return 1.0
-    gini = gini_impurity(pd.Series(groups).value_counts().to_numpy()) if len(groups) > 0 else np.nan
-    purity = gini_max - gini
-
-    return np.nan if np.isnan(purity) else max(0.0, purity)
-
-
-def gene_expression(adj, cells, genes):
-    """Find the cells that express each gene
-
-    `gene_expression` returns the fraction of cells expressing each gene and which cells do
-
-    This function takes the adjacency, the cells and the genes and reads the cell x gene block of the adjacency (a cell and a gene
-    share a hyperedge when the cell expresses the gene).
-
-    Args:
-        adj: An Adjacency
-        cells: An array of strings of cell names
-        genes: A list of strings of gene names
-    Returns:
-        A tuple of a dict of each gene's fraction of cells and a dict of each gene's boolean array over the cells
-    """
-    C = (adj.H[adj.positions(cells)] @ adj.H[adj.positions(genes)].T).toarray()
-    frac = {g: C[:, k].sum() / len(cells) for k, g in enumerate(genes)}
-    expressed = {g: C[:, k] > 0 for k, g in enumerate(genes)}
-
-    return frac, expressed
-
-
-def pair_terms(genes, ss, rr, same, frac, expressed, groups, gini_max):
-    present = np.zeros(len(groups), dtype=bool)
-    for g in genes:
-        present |= expressed[g]
-    n_present = int(present.sum())
-    pct_min = min(frac[g] for g in genes)
-    purity = group_purity(groups[present], gini_max)
-
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", RuntimeWarning)
-        max_score = np.mean(np.maximum(ss, rr)[present]) if n_present > 0 else np.nan
-    if same:
-        balance = 0.0
-    else:
-        d = (rr - ss)[present]
-        d = d[~np.isnan(d)]
-        up = int(np.sum(d > 0))
-        balance = gini_impurity([len(d) - up, up]) / 0.5
-
-    return [n_present / len(groups), pct_min, max_score, balance, purity]
-
-
-def batch_size(threads, n_cells):
-    return max(threads, min(max(256, 32 * threads), (1 << 26) // (16 * n_cells)))
-
-
-def calculate_priority(lrs, adj, infMat, metadata, layout=None, threads=1, backend="cpu", verbose=False):
-    """Score ligand receptor pairs based on signalling strength and specificity
-
-    `calculate_priority` returns the terms of the priority score of each ligand-receptor pair
-
-    This function takes the ligand-receptor pairs, the adjacency, the influence matrix and the metadata and returns the five terms
-    of each pair's priority score. Pairs are scored in batches of whole ligands: each distinct ligand and receptor subunit grid is
-    scored once per batch, and only one batch of cell scores is in memory at a time.
-
-    Args:
-        lrs: A dataframe of ligand-receptor interactions from generate_lrs_table
-        adj: An Adjacency
-        infMat: An influence matrix from generate_infMat
-        metadata: A dataframe from generate_metadata
-        layout: A GridLayout from score.make_layout, or None to make one
-        threads: An integer number of threads
-        backend: A string, "cpu" or "gpu"
-        verbose: A boolean of whether to print the pairs scored about every 5 s
-    Returns:
-        A float64 array with one row per pair and columns frac, pct_min, max, balance and purity
-    """
-    layout = score.make_layout(infMat, metadata) if layout is None else layout
-    is_cell = (metadata["sample"] != "gene").to_numpy()
-    cells = metadata["cell"].astype(str).to_numpy()[is_cell]
-    groups = metadata["group"].astype(str).to_numpy()[is_cell]
-    gini_max = 1 - 1 / len(np.unique(groups))
-
-    ligands = lrs["ligand"].astype(str).to_numpy()
-    receptors = lrs.iloc[:, 2:].to_numpy(dtype=object)
-    subunits = [[str(r) for r in row if pd.notna(r)] for row in receptors]
-    genes = list(dict.fromkeys(list(ligands) + [r for row in subunits for r in row]))
-    infMat.positions(genes)
-    frac, expressed = gene_expression(adj, cells, genes)
-
-    terms = np.full((len(lrs), len(TERMS)), np.nan)
-    size = batch_size(threads, len(cells))
-    batches = []
-    current = []
-    filled = 0
-    for lig in dict.fromkeys(ligands):
-        rows = np.flatnonzero(ligands == lig)
-        n_grids = len({r for i in rows for r in subunits[i]})
-        if filled > 0 and filled + n_grids > size:
-            batches.append(current)
-            current = []
-            filled = 0
-        current.extend(rows)
-        filled += n_grids
-    if current:
-        batches.append(current)
-
-    done = 0
-    t0 = time.time()
-    shown = t0
-    for rows in batches:
-        grids = list(dict.fromkeys((ligands[i], r) for i in rows for r in subunits[i]))
-        col = {g: k for k, g in enumerate(grids)}
-        sender, receiver = score.score_grids(infMat, layout, [g[0] for g in grids], [g[1] for g in grids], threads, backend)
-        for i in rows:
-            cols = [col[(ligands[i], r)] for r in subunits[i]]
-            ss, rr = score.average_scores(sender, receiver, cols)
-            same = all(ligands[i] == r for r in subunits[i])
-            terms[i] = pair_terms([ligands[i]] + subunits[i], ss, rr, same, frac, expressed, groups, gini_max)
-        done += len(rows)
-        if verbose and (time.time() - shown >= 5 or done == len(lrs)):
-            left = (time.time() - t0) / done * (len(lrs) - done)
-            print(f"  {done} of {len(lrs)} pairs scored" + (f", about {left:.0f} s left" if done < len(lrs) else ""))
-            shown = time.time()
-
-    return terms
-
-
-def score_priority(terms, weight=1):
-    """Combine priority terms into priority scores
-
-    `score_priority` returns the priority score of each ligand-receptor pair for one weight
-
-    This function takes the priority terms of calculate_priority and returns their weighted geometric mean, the first term (frac)
-    weighted by weight and the others by 1. A term of weight 0 is left out, as R's weighted.mean does.
-
-    Args:
-        terms: A float64 array of priority terms from calculate_priority, one row per pair
-        weight: A weight of at least 0 for frac
-    Returns:
-        A float64 array of priority scores
-    """
-    w = np.array([weight, 1, 1, 1, 1], dtype=np.float64)
-    use = w != 0
-    with np.errstate(divide="ignore", invalid="ignore"):
-        priority = np.exp((np.log(terms[:, use]) * w[use]).sum(axis=1) / w.sum())
-
-    return priority
-
-
 def permutation_test(x, background):
+    """The fraction of background priorities (NaN left out) at least as large as x; NaN when none or x is NaN"""
     background = background[~np.isnan(background)]
     if len(background) == 0 or np.isnan(x):
         return np.nan
@@ -207,6 +53,7 @@ def permutation_test(x, background):
 
 
 def p_adjust_bh(p):
+    """Benjamini-Hochberg adjusted p-values, as R's p.adjust(method="BH") (NaN kept, not counted)"""
     p = np.asarray(p, dtype=np.float64)
     out = np.full(len(p), np.nan)
     ok = ~np.isnan(p)
@@ -225,8 +72,15 @@ def p_adjust_bh(p):
 
 
 def check_weights(weights):
-    weights = list(weights)
-    if len(weights) == 0 or not all(isinstance(w, (int, float, np.integer, np.floating)) and np.isfinite(w) and w >= 0 for w in weights):
+    """Return the weights as a list of numbers of at least 0 that print differently (each names a result and a file)"""
+    if isinstance(weights, (int, float, np.integer, np.floating)) and not isinstance(weights, bool):
+        weights = [weights]
+    try:
+        weights = list(weights)
+    except TypeError:
+        raise ValueError("weights must be numbers of at least 0, e.g. [1, 0.5]") from None
+    if len(weights) == 0 or not all(isinstance(w, (int, float, np.integer, np.floating)) and not isinstance(w, bool)
+                                    and np.isfinite(w) and w >= 0 for w in weights):
         raise ValueError("weights must be numbers of at least 0, e.g. [1, 0.5]")
     names = [weight_name(w) for w in weights]
     if len(set(names)) != len(names):
@@ -239,76 +93,125 @@ def weight_name(weight):
     return f"{weight:g}"
 
 
-def prioritize_lr(lrs, adj, infMat, metadata, weights=(1,), significance=False, outdir="6.priority", threads=None, seed=None,
-                  background=None, backend="auto", verbose=True):
-    """Order ligand-receptor pairs by signaling strength and specificity
+def priority_filename(weight):
+    return f"priority.{weight_name(weight)}.csv"
 
-    `prioritize_lr` returns the ligand-receptor pairs ordered by priority, one table per weight
 
-    This function takes the ligand-receptor pairs, the adjacency, the influence matrix and the metadata and ranks the pairs by a
-    priority score: the weighted geometric mean of five terms of the cells that express a pair's genes (their fraction of all cells,
-    the smallest fraction of cells expressing one of its genes, the mean of each cell's larger score as sender or receiver, how
-    evenly they split into senders and receivers, and how much they concentrate in some groups). Cells are scored once for all
-    weights. With significance, the p-value of a pair is the fraction of 1000 background pairs of random genes whose priority is
-    at least as high (steps of 0.001, 0 when none is as high); p_adj is its Benjamini-Hochberg adjustment. Background pairs
-    without a priority (NaN) are left out, with a warning.
+def prioritize_lr(lrs: pd.DataFrame, adj, inf_mat, metadata: pd.DataFrame, *, weights: float | Sequence[float] = 1,
+                  significance: bool = False, seed: int | None = None, exact_priority: bool = False, threads: int | None = None,
+                  memory_gb: float | None = None, resume: bool = True, verbose: bool = True, outdir: str | None = "6.priority",
+                  background: pd.DataFrame | None = None, backend: str = "auto") -> dict[float, pd.DataFrame]:
+    """Rank ligand-receptor pairs by signaling strength and specificity
+
+    `prioritize_lr` returns the ligand-receptor pairs ranked by a priority score, one table per weight
+
+    The priority of a pair is the weighted geometric mean of five terms of the cells that express any of its genes: frac (their
+    fraction of all cells, weighted by weight; the others have weight 1), pct_min (the smallest fraction of cells expressing one of
+    the genes), max (the mean of each cell's larger score as sender or receiver), balance (how evenly the cells split into senders
+    and receivers) and purity (how concentrated they are in some groups; 1 without groups). Cells are scored once for all weights.
+
+    With significance, 1000 background pairs of random genes of the hypergraph are scored like the real pairs: the p-value of a
+    pair is the fraction of background pairs whose priority is at least as high (steps of 0.001, 0 when none), p_adj its
+    Benjamini-Hochberg adjustment; background pairs without a priority (NaN) are left out, with a warning. Pairs are first screened:
+    a quick pass bounds each priority, and only pairs whose rank or p-value the bounds cannot settle are scored fully. The other
+    real pairs' priorities are the middle of their bounds, typically within ~1e-9 of exact, while p, p_adj and order are exact;
+    exact_priority=True scores every pair exactly. Results equal the R package's (HyperCom 0.3.2) given the same background.
+
+    Memory grows with the pairs of cells in the same sample (the sum over samples of the squared number of cells): exact scoring
+    needs about 17.6 bytes per pair plus about 1.1 GB. When that is more than memory_gb, pairs are scored in memory mode (about 5.5
+    bytes per pair, priorities within ~1e-11 of exact; needs the default influence method "woodbury"); when neither fits, the run
+    stops at the start with the estimate.
+
+    With outdir and resume, the pairs scored so far are kept in `<outdir>/cache`: a stopped run continues where it stopped when
+    the same call is run again (the cache is removed once the priority files are written).
 
     Args:
         lrs: A dataframe of ligand-receptor interactions from generate_lrs_table
         adj: An Adjacency from generate_adjacency_matrix
-        infMat: An influence matrix from generate_infMat
-        metadata: A dataframe from generate_metadata
-        weights: A list of weights of at least 0, one result each, for the fraction of cells expressing a pair's genes: 1 weighs
-            it like the other four terms, less than 1 favors pairs of fewer cells, 0 leaves it out
-        significance: A boolean of whether to add p-values
-        outdir: A string naming the output directory, or None to write no files
-        threads: An integer number of threads, None for all cores
+        inf_mat: An influence matrix from generate_inf_mat
+        metadata: A dataframe from generate_metadata (with its gene rows for significance)
+        weights: A weight of at least 0 for frac, or several (one result each): 1 weighs it like the other terms, less favors pairs
+            of fewer cells, 0 leaves it out
+        significance: Whether to add p-values (columns p and p_adj)
         seed: An integer seed for the background pairs, or None
-        background: A dataframe of background pairs with the columns of lrs to use instead of drawing them, or None
-        backend: A string, "auto" (GPU when CuPy finds one), "cpu" or "gpu"
-        verbose: A boolean of whether to print progress
+        exact_priority: Whether to score every real pair exactly with significance
+        threads: A number of threads, None for one per physical core; results do not depend on it
+        memory_gb: Gigabytes the run may use, None for 90% of the computer's memory, inf for no limit
+        resume: Whether to keep the pairs scored so far in `<outdir>/cache` (ignored without outdir)
+        verbose: Whether to print progress
+        outdir: A directory for the files priority.<weight>.csv (and the cache), or None to write no files
+        background: A dataframe of background pairs with the columns of lrs to use instead of drawing them (e.g. R's), or None
+        backend: "auto" (GPU when CuPy finds one), "cpu" or "gpu"; memory mode and screening run on the CPU
     Returns:
-        A dict of dataframes keyed by weight name ("1", "0.5"), each the pairs ordered by their priority column, with columns p
-        and p_adj when significance is True
+        A dict of dataframes keyed by weight, each the pairs of lrs ordered by decreasing priority: the columns of lrs, priority,
+        and with significance p and p_adj
     """
+    from hypercom import cache as cache_step
+    from hypercom import screen
+
     weights = check_weights(weights)
+    for flag, name in [(significance, "significance"), (exact_priority, "exact_priority"), (resume, "resume"), (verbose, "verbose")]:
+        utils.check_flag(flag, name)
+    kernel.check_memory(memory_gb)
+    utils.check_outdir(outdir)
+    metadata_step.check_metadata(metadata, significance)
+    lrs = preprocess.clean_lrdb(lrs, "lrs", empty_ok=True)
+    in_graph = preprocess.lrs_in_graph(lrs, inf_mat.nodes)
+    if len(lrs) > 0 and not in_graph.any():
+        raise ValueError("no interaction of lrs has all its genes in inf_mat: make lrs, adj and inf_mat from the same counts")
+    if not in_graph.all():
+        warnings.warn(f"{int((~in_graph).sum())} interactions of lrs have genes that are not nodes of inf_mat (not connected to the rest "
+                      "of the hypergraph) and are left out")
+        lrs = lrs.loc[in_graph].reset_index(drop=True)
+    kern = kernel.choose_kernel(inf_mat, metadata, memory_gb, verbose)
+    cached = None
+    if resume and outdir is not None:
+        cached = cache_step.open_cache(os.path.join(outdir, "cache"), adj, inf_mat, metadata, kern.type)
+    if significance and background is None:
+        if seed is None and cached is not None and cached.background is not None and list(cached.background.columns) == list(lrs.columns):
+            background = cached.background
+        else:
+            background = generate_background_lrs(lrs, metadata, rng=np.random.default_rng(seed))
     threads = utils.get_threads(threads)
     backend = score.choose_backend(backend)
-    if significance and background is None:
-        background = generate_background_lrs(lrs, metadata, rng=np.random.default_rng(seed))
     if verbose:
-        print(f"Scoring {len(lrs)} ligand-receptor pairs" + (f" and {len(background)} background pairs" if significance else "")
-              + f" on {threads} thread{'s' if threads > 1 else ''} ({backend})")
+        print(f"Scoring {len(lrs)} ligand-receptor pairs" + (f" and screening {len(background)} background pairs" if significance else "")
+              + f" on {threads} thread{'s' if threads > 1 else ''}")
+    if cached is not None and significance:
+        cached.background = background
 
-    layout = score.make_layout(infMat, metadata)
-    terms = calculate_priority(lrs, adj, infMat, metadata, layout, threads, backend, verbose)
+    run = terms_step.RunInputs(adj, inf_mat, metadata, threads, kern, backend)
     if significance:
-        if verbose:
-            print(f"Scoring {len(background)} background pairs")
-        bg_terms = calculate_priority(background, adj, infMat, metadata, layout, threads, backend, verbose)
-        no_priority = int(np.isnan(score_priority(bg_terms, weights[0])).sum())
-        if no_priority > 0:
-            warnings.warn(f"{no_priority} of {len(background)} background pairs have no priority (NaN) and are left out of the "
-                          f"p-values, which use the other {len(background) - no_priority}")
+        sp = screen.screened_priority(lrs, background, weights, run, cached, exact_priority, verbose)
+        if verbose and not exact_priority:
+            print(f"  {sp['refined_real']} of {len(lrs)} real pairs needed full scoring; the others' priorities are estimated, typically "
+                  "within ~1e-9, with exact p-values and order (exact_priority=True scores all)")
+        if sp["no_priority"] > 0:
+            warnings.warn(f"{sp['no_priority']} of {len(background)} background pairs have no priority (NaN) and are left out of the "
+                          f"p-values, which use the other {len(background) - sp['no_priority']}")
+    else:
+        terms = terms_step.calculate_priority(lrs, run, cached, verbose)
 
     if outdir is not None:
         os.makedirs(outdir, exist_ok=True)
-    lrs_list = {}
-    for weight in weights:
+    results = {}
+    for k, weight in enumerate(weights):
         current = lrs.copy()
-        current["priority"] = score_priority(terms, weight)
+        current["priority"] = sp["priority"][:, k] if significance else terms_step.score_priority(terms, weight)
         current = current.sort_values("priority", ascending=False, kind="stable", na_position="last").reset_index(drop=True)
         if significance:
-            bg_priority = score_priority(bg_terms, weight)
-            current["p"] = [permutation_test(x, bg_priority) for x in current["priority"]]
+            current["p"] = [permutation_test(x, sp["background"][:, k]) for x in current["priority"]]
             current["p_adj"] = p_adjust_bh(current["p"])
 
         outfile = None
         if outdir is not None:
-            outfile = os.path.join(outdir, f"priority.{weight_name(weight)}.csv")
+            outfile = os.path.join(outdir, priority_filename(weight))
             current.to_csv(outfile, index=False)
         if verbose:
-            print(f"Weight {weight_name(weight)}: top pair {current.iloc[0, 0]}" + (f", written to {outfile}" if outfile else ""))
-        lrs_list[weight_name(weight)] = current
+            print(f"Weight {weight_name(weight)}: top pair {current.iloc[0, 0] if len(current) else None}"
+                  + (f", written to {outfile}" if outfile else ""))
+        results[weight] = current
+    if cached is not None:
+        cache_step.close_cache(cached.dir)
 
-    return lrs_list
+    return results

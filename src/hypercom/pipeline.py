@@ -1,7 +1,11 @@
-"""The whole pipeline: HyperCom() on counts and cell metadata, HyperCom_anndata() on an AnnData"""
+"""The whole pipeline: run() on counts and cell metadata, run_scanpy() on a scanpy AnnData"""
+from __future__ import annotations
+
+import dataclasses
 import glob
 import os
 import warnings
+from collections.abc import Sequence
 
 import anndata
 import numpy as np
@@ -9,112 +13,251 @@ import pandas as pd
 
 from hypercom import hypergraph
 from hypercom import influence
+from hypercom import kernel
 from hypercom import metadata as metadata_step
 from hypercom import preprocess
-from hypercom import prioritize
+from hypercom import prioritize as prioritize_step
 from hypercom import score
 from hypercom import utils
 
+STEP_FILES = {"counts": "0.counts.h5ad", "lrs": "1.lrs.csv", "hyperedges": "2.hyperedges.csv", "adj": "3.adj.npz",
+              "inf_mat": "4.inf_mat.npz", "metadata": "5.metadata.csv", "priority": "6.priority"}
 
-def HyperCom(lrdb, counts, metadata, sample, group=None, keep=None, weights=(1,), significance=False, outdir="HyperCom",
-             threads=None, seed=None, verbose=True, infmat_method="woodbury", backend="auto", layer=None):
+
+@dataclasses.dataclass
+class HyperComResult:
+    """The results of a HyperCom run
+
+    Attributes:
+        priority: The ranked pairs, one dataframe per weight keyed by weight (e.g. `res.priority[1]`); None with prioritize=False
+        metadata: Cell (and gene) metadata from generate_metadata
+        inf_mat: The influence matrix from generate_inf_mat
+        adj: The adjacency from generate_adjacency_matrix
+        lrs: The interactions whose genes are all in the hypergraph
+    """
+    priority: dict | None
+    metadata: pd.DataFrame
+    inf_mat: object
+    adj: hypergraph.Adjacency
+    lrs: pd.DataFrame
+
+    def score(self, ligand: str | None = None, receptors: str | Sequence[str] | None = None, **kwargs) -> pd.DataFrame:
+        """score_hypercom on this run's influence matrix and metadata (kwargs: threads, memory_gb, verbose, backend)"""
+        return score.score_hypercom(self.inf_mat, self.metadata, ligand, receptors, **kwargs)
+
+
+def check_run_cells(X, cells, metadata, sample, group, memory_gb, inf_mat_method, interactions):
+    """Stop before any file is written when expressing cells have a missing or "gene" sample or group, or scoring cannot fit"""
+    expressing = cells[np.asarray((X > 0).sum(axis=1)).ravel() > 0]
+    rows = metadata.loc[expressing]
+    sample_vals = metadata_step.label_values(rows, sample, "all")
+    group_vals = metadata_step.label_values(rows, group, "none")
+    metadata_step.check_labels(sample_vals, group_vals)
+    factored = inf_mat_method == "woodbury" and interactions < len(expressing)
+    kernel.kernel_type(kernel.cell_pairs(pd.Series(sample_vals).value_counts().to_numpy()), memory_gb, factored)
+
+
+def run(lrdb: pd.DataFrame, counts, metadata: pd.DataFrame | None = None, *, sample: str | None = None, group: str | None = None,
+        keep: Sequence[str] | None = None, weights: float | Sequence[float] = 1, significance: bool = False, seed: int | None = None,
+        r: float = 0.5, inf_mat_method: str = "woodbury", exact_priority: bool = False, threads: int | None = None,
+        memory_gb: float | None = None, resume: bool = True, prioritize: bool = True, verbose: bool = True,
+        outdir: str | None = "HyperCom", backend: str = "auto", layer: str | None = None) -> HyperComResult:
     """Run the HyperCom pipeline
 
-    `HyperCom` runs the HyperCom pipeline
+    `run` returns the ligand-receptor pairs ranked by priority and the objects to score cells with
 
-    This function runs filter_counts, generate_lrs_table, generate_hyperedges, generate_adjacency_matrix, generate_infMat,
-    generate_metadata and prioritize_lr, writing every step to outdir (outdir=None writes nothing). Cells of counts that are not
-    row names of metadata are left out, with a warning. The run stops when no interaction of lrdb has all its genes expressed
-    (e.g. lrdb of another species).
+    This function takes counts (cell x gene), their cell metadata (optional) and a ligand-receptor database and runs every step:
+    filter_counts, generate_lrs_table, generate_hyperedges, generate_adjacency_matrix, generate_inf_mat, generate_metadata and
+    prioritize_lr. The results are returned and written to outdir: `res = hypercom.run(...)`, then `res.priority[1]` or
+    `res.score("Thbs1", "Sdc4")`. Ranking the pairs (prioritize_lr) takes most of the time; prioritize=False skips it.
+
+    The input is checked first. Before the first file is written, the run stops when a cell that expresses a ligand or receptor gene
+    has a missing sample or group (or one named "gene"), and when the scoring cannot fit in memory (see memory_gb); it also stops
+    when no interaction of lrdb has all its genes expressed (e.g. lrdb of another species). Cells of counts that are not row names of
+    metadata are left out, with a warning, and so are cells and genes not connected to the rest of the hypergraph. Time and memory
+    grow with the square of the number of cells per sample. A run stopped while pairs are scored continues from the cache in
+    `<outdir>/6.priority/cache` when the same call is run again.
 
     Args:
         lrdb: A dataframe of ligand-receptor interactions, e.g. hypercom.load_lrdb("mouse")
-        counts: An AnnData or a dataframe with row names being cells and column names being genes
-        metadata: A dataframe of cell metadata with row names being cells
-        sample: A string that is the column name for sample in the metadata
-        group: A string that is the column name for group in the metadata, or None
-        keep: A list of strings that are additional metadata columns to keep, or None
-        weights: A list of weights for prioritize_lr, one result each
-        significance: A boolean of whether to add p-values from 1000 background pairs
-        outdir: A string naming the output directory, or None to write no files
-        threads: An integer number of threads, None for all cores
+        counts: An AnnData or a dataframe with row names being cells and column names being genes: raw or normalized counts
+        metadata: A dataframe of cell metadata with row names being cells, or None when there is neither sample, group nor keep
+            (every cell of counts in one sample and one group)
+        sample: The metadata column of the sample, or None for one sample: cells are compared only within their sample
+        group: The metadata column of the group (purity), or None for one group
+        keep: More metadata columns to keep, or None
+        weights: A weight for prioritize_lr, or several (one result each)
+        significance: Whether to add p-values from 1000 background pairs
         seed: An integer seed for the background pairs, or None
-        verbose: A boolean of whether to print progress
-        infmat_method: A string naming the method of generate_infMat: "woodbury", "chol" or "lu"
-        backend: A string, "auto" (GPU when CuPy finds one), "cpu" or "gpu"
-        layer: A string naming the AnnData layer of counts to read, None for X
+        r: The restart probability of generate_inf_mat
+        inf_mat_method: "woodbury" (the default: fastest, least memory, the only one memory mode can use), "chol" or "lu"
+        exact_priority: Whether to score every real pair exactly with significance
+        threads: A number of threads, None for one per physical core
+        memory_gb: Gigabytes the run may use, None for 90% of the computer's memory, inf for no limit
+        resume: Whether to keep the pairs scored so far in `<outdir>/6.priority/cache` (ignored without outdir)
+        prioritize: Whether to rank the pairs; False stops after generate_metadata, with everything score_hypercom needs
+        verbose: Whether to print progress
+        outdir: The output directory, or None to write no files
+        backend: "auto" (GPU when CuPy finds one), "cpu" or "gpu"
+        layer: The AnnData layer of counts to read, None for X
     Returns:
-        A dict of the results also written to outdir: priority (from prioritize_lr), metadata, infMat, adj and lrs
+        A HyperComResult; with outdir the same results are written there: 0.counts.h5ad, 1.lrs.csv, 2.hyperedges.csv, 3.adj.npz,
+        4.inf_mat.npz, 5.metadata.csv and 6.priority/priority.<weight>.csv
     """
-    preprocess.check_lrdb(lrdb)
-    metadata_step.check_columns(metadata, sample, group, keep)
-    weights = prioritize.check_weights(weights)
+    lrdb = preprocess.clean_lrdb(lrdb)
+    if metadata is not None or any(x is not None for x in (sample, group, keep)):
+        metadata_step.check_columns(metadata, sample, group, keep)
+    weights = prioritize_step.check_weights(weights)
+    for flag, name in [(significance, "significance"), (exact_priority, "exact_priority"), (resume, "resume"),
+                       (prioritize, "prioritize"), (verbose, "verbose")]:
+        utils.check_flag(flag, name)
+    kernel.check_memory(memory_gb)
+    utils.check_outdir(outdir)
+    influence.check_restart(r)
+    if inf_mat_method not in ("woodbury", "lu", "chol"):
+        raise ValueError("inf_mat_method must be \"woodbury\", \"lu\" or \"chol\"")
     threads = utils.get_threads(threads)
     backend = score.choose_backend(backend)
     X, cells, genes = utils.read_counts(counts, layer)
-    meta_cells = set(metadata.index.astype(str))
-    in_metadata = np.array([c in meta_cells for c in cells], dtype=bool)
+    if metadata is None:
+        if pd.Index(cells).duplicated().any():
+            raise ValueError("counts needs distinct cell names as row names")
+        metadata = pd.DataFrame(index=cells)
+    meta_cells = pd.Index(metadata.index.astype(str))
+    in_metadata = pd.Index(cells).isin(meta_cells)
     if not in_metadata.any():
+        if pd.Index(genes).isin(meta_cells).any():
+            raise ValueError("counts has cells as columns: give a cell x gene table (AnnData orientation), e.g. counts.T")
         raise ValueError("no cell of counts is a row name of metadata: the row names of metadata must be the cell names of the counts")
+    if prioritize and outdir is not None:
+        wanted = {prioritize_step.priority_filename(w) for w in weights}
+        stale = sorted(os.path.basename(f) for f in glob.glob(os.path.join(outdir, "6.priority", "priority.*.csv"))
+                       if os.path.basename(f) not in wanted)
+        if stale:
+            warnings.warn("outdir already holds priorities of other weights, which are kept: " + ", ".join(stale))
     if not in_metadata.all():
         warnings.warn(f"{int((~in_metadata).sum())} cells of counts are not in metadata and are left out")
+    metadata = metadata.set_axis(meta_cells, axis=0)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
         counts_ad = anndata.AnnData(X=X[np.flatnonzero(in_metadata)], obs=pd.DataFrame(index=cells[in_metadata]),
                                     var=pd.DataFrame(index=genes))
-    files = None
+
+    cc_counts = preprocess.filter_counts(counts_ad, lrdb, outfile=None)
+    lrs = preprocess.generate_lrs_table(cc_counts, lrdb, outfile=None)
+    if len(lrs) == 0:
+        raise ValueError(f"no interaction of lrdb has all its genes expressed in counts ({cc_counts.shape[1]} of its genes are): check that "
+                         "lrdb is of the species of counts (load_lrdb(\"mouse\") or load_lrdb(\"human\")) and that counts is cell x gene")
+    check_run_cells(cc_counts.X, np.asarray(cc_counts.obs_names, dtype=str), metadata, sample, group, memory_gb, inf_mat_method,
+                    preprocess.interaction_edges(lrs))
+    path = (lambda step: None) if outdir is None else (lambda step: os.path.join(outdir, STEP_FILES[step]))
     if outdir is not None:
         os.makedirs(outdir, exist_ok=True)
-        stale = set(os.path.basename(f) for f in glob.glob(os.path.join(outdir, "6.priority", "priority.*.csv")))
-        stale -= {f"priority.{prioritize.weight_name(w)}.csv" for w in weights}
-        if stale:
-            warnings.warn("outdir already holds priorities of other weights, which are kept: " + ", ".join(sorted(stale)))
-        files = {k: os.path.join(outdir, v) for k, v in [("counts", "0.counts.h5ad"), ("lrs", "1.lrs.csv"),
-                 ("hyperedges", "2.hyperedges.csv"), ("adj", "3.adj.npz"), ("infMat", "4.infMat.npz"),
-                 ("metadata", "5.metadata.csv"), ("priority", "6.priority")]}
-    out = (lambda k: None) if files is None else files.get
-
-    cc_counts = preprocess.filter_counts(counts_ad, lrdb, outfile=out("counts"))
-    lrs = preprocess.generate_lrs_table(cc_counts, lrdb, outfile=out("lrs"))
-    if len(lrs) == 0:
-        raise ValueError(f"no interaction of lrdb has all its genes expressed in counts ({cc_counts.shape[1]} of its genes are): "
-                         "check that lrdb is of the species of counts and that counts is cell x gene")
+        cc_counts.write_h5ad(path("counts"))
     if verbose:
-        print(f"{cc_counts.shape[1]} ligand and receptor genes expressed in {cc_counts.shape[0]} cells; {len(lrs)} interactions of "
-              "lrdb have all their genes expressed")
-    hyperedges = hypergraph.generate_hyperedges(cc_counts, lrs, outfile=out("hyperedges"))
-    adj = hypergraph.generate_adjacency_matrix(hyperedges, outfile=out("adj"))
+        print(f"{cc_counts.shape[1]} ligand and receptor genes expressed; {len(lrs)} interactions of lrdb have all their genes expressed")
+    hyperedges = hypergraph.generate_hyperedges(cc_counts, lrs, outfile=path("hyperedges"))
+    adj = hypergraph.generate_adjacency_matrix(hyperedges, outfile=path("adj"))
+    lrs = lrs.loc[preprocess.lrs_in_graph(lrs, adj.nodes)].reset_index(drop=True)
+    if outdir is not None:
+        lrs.to_csv(path("lrs"), index=False)
+    n_cells = int(pd.Index(adj.nodes).isin(cc_counts.obs_names).sum())
     del cc_counts, hyperedges
-    infMat = influence.generate_infMat(adj, method=infmat_method, outfile=out("infMat"))
+    inf_mat = influence.generate_inf_mat(adj, r=r, method=inf_mat_method, threads=threads, outfile=path("inf_mat"))
     if verbose:
-        print(f"Hypergraph of {len(adj.nodes)} cells and genes; influence matrix made (method \"{infmat_method}\")")
-    meta = metadata_step.generate_metadata(infMat, metadata, sample, group, keep, outfile=out("metadata"))
-    priority = prioritize.prioritize_lr(lrs, adj, infMat, meta, weights=weights, significance=significance, outdir=out("priority"),
-                                        threads=threads, seed=seed, backend=backend, verbose=verbose)
-    if verbose and outdir is not None:
-        print(f"Done: results in {outdir}")
+        print(f"Hypergraph of {n_cells} cells and {len(adj.nodes) - n_cells} genes; influence matrix made (method \"{inf_mat_method}\")")
+    meta = metadata_step.generate_metadata(inf_mat, metadata, sample=sample, group=group, keep=keep, outfile=path("metadata"))
+    priority = None
+    if prioritize:
+        priority = prioritize_step.prioritize_lr(lrs, adj, inf_mat, meta, weights=weights, significance=significance, seed=seed,
+                                            exact_priority=exact_priority, threads=threads, memory_gb=memory_gb, resume=resume,
+                                            verbose=verbose, outdir=path("priority"), backend=backend)
+    if verbose:
+        print("Done" + ("" if prioritize else " (pairs not ranked: prioritize=False)")
+              + (f": results in {outdir}" if outdir is not None else ""))
 
-    return {"priority": priority, "metadata": meta, "infMat": infMat, "adj": adj, "lrs": lrs}
+    return HyperComResult(priority=priority, metadata=meta, inf_mat=inf_mat, adj=adj, lrs=lrs)
 
 
-def HyperCom_anndata(adata, lrdb, sample, layer=None, group=None, keep=None, weights=(1,), significance=False, outdir="HyperCom",
-                     threads=None, seed=None, verbose=True, infmat_method="woodbury", backend="auto"):
-    """Run the HyperCom pipeline on an AnnData
+def scanpy_counts(adata, layer=None, use_raw=None):
+    """Pick the counts of a scanpy AnnData: a layer, else adata.raw (all genes, before scaling), else X
 
-    `HyperCom_anndata` runs the HyperCom pipeline on the counts and cell metadata of an AnnData
+    Args:
+        adata: An AnnData
+        layer: A layer name, or None
+        use_raw: Whether to read adata.raw; None reads it when X has negative values (scaled) or adata.raw has more genes
+    Returns:
+        An AnnData of counts with adata's cells
+    """
+    if layer is not None:
+        if use_raw:
+            raise ValueError("give layer or use_raw, not both")
+        if layer not in adata.layers:
+            raise ValueError(f"layer \"{layer}\" is not a layer of adata; its layers: " + ", ".join(adata.layers.keys()))
+        return anndata.AnnData(X=adata.layers[layer], obs=pd.DataFrame(index=adata.obs_names), var=pd.DataFrame(index=adata.var_names))
+    if use_raw is None:
+        use_raw = adata.raw is not None and (adata.raw.n_vars > adata.n_vars or has_negative(adata.X))
+    if use_raw:
+        if adata.raw is None:
+            raise ValueError("use_raw=True but adata.raw is None")
+        return anndata.AnnData(X=adata.raw.X, obs=pd.DataFrame(index=adata.obs_names), var=pd.DataFrame(index=adata.raw.var_names))
 
-    This function runs HyperCom on X (or a layer) of an AnnData with its obs as the cell metadata. Raw or normalised counts both
-    work (HyperCom uses whether each gene is above 0 in each cell); scaled data with negative values stops.
+    return adata
+
+
+def has_negative(X):
+    data = X.data if hasattr(X, "data") and not isinstance(X, np.ndarray) else np.asarray(X)
+
+    return data.size > 0 and np.nanmin(data) < 0
+
+
+def run_scanpy(adata, lrdb: pd.DataFrame, *, sample: str | None = None, group: str | None = None, keep: Sequence[str] | None = None,
+               layer: str | None = None, use_raw: bool | None = None, key_added: str | None = "hypercom", **kwargs) -> HyperComResult:
+    """Run the HyperCom pipeline on a scanpy AnnData
+
+    `run_scanpy` runs `run` on the counts of an AnnData as scanpy workflows keep them, with adata.obs as the cell metadata, and stores
+    the ranked pairs in adata.uns[key_added]
+
+    The counts are read from layer when given (e.g. "counts"), else from adata.raw when X has been scaled (negative values) or
+    subset to highly variable genes (adata.raw holds more genes), else from X. Raw or log-normalized counts give the same results
+    (HyperCom uses whether each gene is above 0 in each cell); scaled data stops.
 
     Args:
         adata: An AnnData with cells as observations and genes as variables
         lrdb: A dataframe of ligand-receptor interactions, e.g. hypercom.load_lrdb("mouse")
-        sample: A string that is the column name for sample in adata.obs
-        layer: A string naming the layer to read counts from, None for X
-        group, keep, weights, significance, outdir, threads, seed, verbose, infmat_method, backend: as for HyperCom
+        sample: The adata.obs column of the sample, or None for one sample
+        group: The adata.obs column of the group, or None for one group
+        keep: More adata.obs columns to keep in the metadata, or None
+        layer: The layer of counts to read, or None
+        use_raw: Whether to read adata.raw; None decides as above
+        key_added: The adata.uns key for the results ({"priority": {weight name: dataframe}, "params": {...}}), or None to store
+            nothing
+        **kwargs: Further arguments of `run` (weights, significance, seed, threads, memory_gb, outdir, ...)
     Returns:
-        A dict of the results also written to outdir: priority, metadata, infMat, adj and lrs
+        A HyperComResult
     """
-    return HyperCom(lrdb, adata, adata.obs, sample, group=group, keep=keep, weights=weights, significance=significance,
-                    outdir=outdir, threads=threads, seed=seed, verbose=verbose, infmat_method=infmat_method, backend=backend,
-                    layer=layer)
+    counts = scanpy_counts(adata, layer, use_raw)
+    res = run(lrdb, counts, adata.obs, sample=sample, group=group, keep=keep, **kwargs)
+    if key_added is not None and res.priority is not None:
+        adata.uns[key_added] = {"priority": {prioritize_step.weight_name(w): df for w, df in res.priority.items()},
+                                "params": {"sample": sample, "group": group, "layer": layer,
+                                           "weights": [float(w) for w in res.priority],
+                                           "significance": bool(kwargs.get("significance", False))}}
+
+    return res
+
+
+def add_scores(adata, scores: pd.DataFrame, key: str = "hypercom", columns: Sequence[str] = ("sender", "receiver", "hypercom")):
+    """Put cell scores of score_hypercom into adata.obs (e.g. for sc.pl.umap(adata, color="hypercom_hypercom"))
+
+    Args:
+        adata: An AnnData whose obs names are the cells of the scores
+        scores: A dataframe from score_hypercom
+        key: The prefix of the new obs columns, key_<column>
+        columns: The score columns to add
+    Returns:
+        None; adata.obs gets one column per score, NaN for cells without a score
+    """
+    by_cell = scores.set_index("cell")
+    for col in columns:
+        adata.obs[f"{key}_{col}"] = by_cell[col].reindex(adata.obs_names).to_numpy()

@@ -127,9 +127,8 @@ def score_grids_gpu(layout, A, B, lig, rec, threads):
         a = ones if net else cp.ascontiguousarray(A_gpu[:, lig[k]])
         b = ones if net else cp.ascontiguousarray(B_gpu[rec[k], :])
         row_sum, row_cnt, col_sum, col_cnt, K = rank_grid_gpu(layout, a, b, net)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            denom = np.float64(K - 1)
-            sender[:, k] = row_sum / denom / row_cnt
-            receiver[:, k] = col_sum / denom / col_cnt
+        denom = np.float64(K - 1)
+        sender[:, k] = kernel_cpu.rank_mean(row_sum, row_cnt, denom)
+        receiver[:, k] = kernel_cpu.rank_mean(col_sum, col_cnt, denom)
 
     return sender, receiver

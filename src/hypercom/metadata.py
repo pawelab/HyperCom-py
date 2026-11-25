@@ -5,7 +5,7 @@ import pandas as pd
 from hypercom import utils
 
 
-def check_columns(metadata, sample, group=None, keep=None):
+def check_columns(metadata, sample=None, group=None, keep=None):
     if not isinstance(metadata, pd.DataFrame):
         raise TypeError("metadata must be a dataframe with row names being cells")
     for arg in [sample, group]:
@@ -33,66 +33,136 @@ def unique_names(names, taken):
     return out
 
 
-def generate_metadata(infMat, metadata, sample, group=None, keep=None, outfile="5.metadata.csv"):
+def generate_metadata(inf_mat, metadata, *, sample=None, group=None, keep=None, outfile="5.metadata.csv"):
     """Generate cleaned metadata table
 
     `generate_metadata` returns a minimal metadata dataframe
 
     This function takes an influence matrix and a metadata table and makes a table of the node name, sample and group of every
-    node. Without group all cells are in one group. Nodes that are not cells of the metadata are genes: their sample, group and
-    kept columns are "gene". Kept columns named cell, sample or group are renamed (e.g. sample.1). Cells are compared only within
-    their sample, so every sample needs at least 2 cells in the graph (cells that express a ligand or receptor gene).
+    node. Without sample all cells are in one sample ("all"), without group in one group ("none"). Nodes that are not cells of the
+    metadata are genes: their sample and group are "gene", kept text and category columns get "gene" and kept number and boolean
+    columns get NaN. Kept columns named cell, sample or group are renamed (e.g. sample.1). Cells are compared only within their
+    sample, so every sample needs at least 2 cells in the graph (cells that express a ligand or receptor gene). Sample and group are
+    categories in order of first appearance in metadata, as the R package's factors.
 
     Args:
-        infMat: An influence matrix from generate_infMat (only its node names are read)
+        inf_mat: An influence matrix from generate_inf_mat (only its node names are read)
         metadata: A dataframe containing cell metadata with row names being cells (e.g. AnnData obs)
-        sample: A string that is the column name for sample in the metadata
-        group: A string that is the column name for group in the metadata, or None
+        sample: A string that is the column name for sample in the metadata, or None for one sample
+        group: A string that is the column name for group in the metadata, or None for one group
         keep: A list of strings that are additional column names to keep, or None
         outfile: A string naming the output file, or None to write none
     Returns:
         A dataframe with columns cell, sample, group and the kept columns, one row per node of the influence matrix
     """
     check_columns(metadata, sample, group, keep)
-    nodes = np.asarray(infMat.nodes, dtype=str)
+    nodes = np.asarray(inf_mat.nodes, dtype=str)
     cells = np.asarray(metadata.index.astype(str))
 
-    sample_vals = metadata[sample].astype(object).where(metadata[sample].notna(), None)
-    if group is None:
-        group_vals = pd.Series("none", index=metadata.index, dtype=object)
-    else:
-        group_vals = metadata[group].astype(object).where(metadata[group].notna(), None)
-    sample_vals = sample_vals.map(lambda x: None if x is None else str(x))
-    group_vals = group_vals.map(lambda x: None if x is None else str(x))
+    sample_vals = label_values(metadata, sample, "all")
+    group_vals = label_values(metadata, group, "none")
 
     in_graph = pd.Index(cells).isin(nodes)
     if not in_graph.any():
-        raise ValueError("no node of infMat is a row name of metadata: the row names of metadata must be the cell names of the counts")
-    missing_sample = int(sample_vals[in_graph].isna().sum())
-    missing_group = int(group_vals[in_graph].isna().sum())
-    if missing_sample > 0 or missing_group > 0:
-        raise ValueError(f"sample and group must not be missing for cells in the graph: {missing_sample} cells miss a sample and "
-                         f"{missing_group} a group")
-    if (sample_vals == "gene").any() or (group_vals == "gene").any():
-        raise ValueError("\"gene\" labels gene nodes and cannot name a sample or group")
-    sizes = sample_vals[in_graph].value_counts()
+        raise ValueError("no node of inf_mat is a row name of metadata: the row names of metadata must be the cell names of the counts")
+    check_labels(sample_vals[in_graph], group_vals[in_graph])
+    sizes = pd.Series(sample_vals[in_graph]).value_counts(sort=False)
     if (sizes < 2).any():
         raise ValueError("every sample needs at least 2 cells in the graph (cells that express a ligand or receptor gene), as cells "
-                         "are compared only within their sample; remove the cells of: " + ", ".join(sizes.index[sizes < 2]))
+                         "are compared only within their sample; remove the cells of: " + ", ".join(map(str, sizes.index[sizes < 2])))
 
-    clean_df = pd.DataFrame({"cell": cells, "sample": sample_vals.to_numpy(), "group": group_vals.to_numpy()})
+    clean_df = pd.DataFrame({"cell": cells, "sample": label_category(sample_vals), "group": label_category(group_vals)})
     if keep is not None:
         additional = metadata[list(keep)].reset_index(drop=True)
         additional.columns = unique_names(list(additional.columns), clean_df.columns)
         clean_df = pd.concat([clean_df, additional], axis=1)
 
+    kinds = {col: column_kind(clean_df[col]) for col in clean_df.columns[1:]}
+    for col, kind in kinds.items():
+        if kind == "category" and "gene" not in clean_df[col].cat.categories:
+            clean_df[col] = clean_df[col].cat.add_categories("gene")
     clean_df = clean_df.drop_duplicates("cell").set_index("cell").reindex(nodes).rename_axis("cell").reset_index()
     genes = ~pd.Index(nodes).isin(cells)
-    for col in clean_df.columns[1:]:
-        clean_df[col] = clean_df[col].astype(object)
-        clean_df.loc[genes, col] = "gene"
+    for col, kind in kinds.items():
+        x = clean_df[col]
+        if kind == "category":
+            x[genes] = "gene"
+        elif kind == "number":
+            if genes.any():
+                x = x.astype(object) if pd.api.types.is_object_dtype(x) or pd.api.types.is_bool_dtype(x) else x.astype("float64")
+                x[genes] = np.nan
+        else:
+            x = x.astype(object)
+            x[genes] = "gene"
+        clean_df[col] = x
 
     if outfile is not None:
         utils.check_outfile(outfile)
         clean_df.to_csv(outfile, index=False)
     return clean_df
+
+
+def column_kind(x):
+    if isinstance(x.dtype, pd.CategoricalDtype):
+        return "category"
+    if pd.api.types.is_bool_dtype(x) or (pd.api.types.is_numeric_dtype(x) and not pd.api.types.is_object_dtype(x)):
+        return "number"
+
+    return "text"
+
+
+def label_values(metadata, column, single):
+    """Read a sample or group column as strings
+
+    `label_values` returns the labels of a metadata column as strings (None where missing), or one label for every row
+
+    Args:
+        metadata: A dataframe
+        column: A string naming a column, or None
+        single: A string, the label of every row without a column
+    Returns:
+        An object array of strings and None
+    """
+    if column is None:
+        return np.array([single] * len(metadata), dtype=object)
+
+    return np.array([None if pd.isna(x) else str(x) for x in metadata[column]], dtype=object)
+
+
+def label_category(values):
+    categories = list(pd.unique(pd.Series([v for v in values if v is not None], dtype=object))) + ["gene"]
+    categories = list(dict.fromkeys(categories))
+
+    return pd.Categorical(values, categories=categories)
+
+
+def check_labels(sample_vals, group_vals):
+    missing_sample = int(sum(v is None for v in sample_vals))
+    missing_group = int(sum(v is None for v in group_vals))
+    if missing_sample > 0 or missing_group > 0:
+        raise ValueError(f"sample and group must not be missing for cells in the graph: {missing_sample} cells miss a sample and "
+                         f"{missing_group} a group")
+    if any(v == "gene" for v in sample_vals) or any(v == "gene" for v in group_vals):
+        raise ValueError("\"gene\" labels gene nodes and cannot name a sample or group")
+
+    return None
+
+
+def check_metadata(metadata, significance=False):
+    """Check that metadata comes from generate_metadata
+
+    `check_metadata` stops unless metadata has columns cell, sample and group, and, with significance, gene rows
+
+    Args:
+        metadata: A dataframe
+        significance: A boolean of whether p-values are asked for (their background pairs are drawn from the gene rows)
+    Returns:
+        None
+    """
+    msg = "metadata must come from generate_metadata (columns cell, sample and group)"
+    if not isinstance(metadata, pd.DataFrame) or not all(c in metadata.columns for c in ["cell", "sample", "group"]):
+        raise ValueError(msg)
+    if significance and not (metadata["sample"].astype(object) == "gene").any():
+        raise ValueError(msg + ", with its gene rows: the background pairs of the p-values are drawn from them")
+
+    return None

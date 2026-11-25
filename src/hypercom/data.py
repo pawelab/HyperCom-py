@@ -17,8 +17,8 @@ def load_lrdb(species="mouse"):
     `load_lrdb` returns the CellChat ligand-receptor interactions of a species
 
     This function takes a species and returns its CellChat database in the format HyperCom uses: the interaction name, a column
-    named ligand, and receptor subunit columns r1, ..., rn (NaN where a complex has fewer subunits). Human has 2240 interactions
-    (gene symbols in capitals), mouse 2377.
+    named ligand, and receptor subunit columns r1, ..., rn (NaN where a complex has fewer subunits), as R HyperCom 0.3.2 ships them. Human has 2240 interactions
+    (gene symbols in capitals), mouse 2374.
 
     Args:
         species: A string, "mouse" or "human"

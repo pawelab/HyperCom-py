@@ -1,19 +1,25 @@
 """Pipeline steps 2-3: hyperedges, and the adjacency matrix of the hypergraph kept as its incidence"""
+import warnings
+
 import numpy as np
 import pandas as pd
 import scipy.sparse
+import scipy.sparse.csgraph
 
+from hypercom import preprocess
 from hypercom import utils
 
 
-def generate_hyperedges(counts, lrs, outfile="2.hyperedges.csv"):
+def generate_hyperedges(counts, lrs, *, outfile="2.hyperedges.csv"):
     """Generate a table of hyperedges
 
     `generate_hyperedges` returns a dataframe of hyperedges
 
     This function takes filtered counts and a table of ligand-receptor interactions and returns a table of hyperedges: one per
     ligand-receptor interaction (its genes) and one per gene (the gene and the cells that express it). Cells are nodes named by
-    the cell names of counts, so they must be unique (prefix barcodes with their sample when merging samples).
+    the cell names of counts, so they must be unique (prefix barcodes with their sample when merging samples). Only the largest
+    connected part of the hypergraph is kept (the first of equally large parts): cells and genes that no path of hyperedges joins
+    to it could neither send nor receive anything, and are left out with a warning that counts them.
 
     Args:
         counts: An AnnData from filter_counts
@@ -23,33 +29,88 @@ def generate_hyperedges(counts, lrs, outfile="2.hyperedges.csv"):
         A dataframe with one row per node of each hyperedge: columns edge (an interaction or a gene), node (a gene or cell in it)
         and weight (1)
     """
+    lrs = preprocess.clean_lrdb(lrs, "lrs", empty_ok=True)
     cells = np.asarray(counts.obs_names.astype(str))
     dup_cells = pd.unique(cells[pd.Index(cells).duplicated()])
     if len(dup_cells) > 0:
         raise ValueError("cell names used by several cells of counts (prefix them with their sample): " + ", ".join(dup_cells[:10]))
-    genes = np.asarray(counts.var_names.astype(str))
+    count_genes = np.asarray(counts.var_names.astype(str))
 
     lr = lrs.iloc[:, 1:].to_numpy(dtype=object)
     lr_edge = np.repeat(lrs.iloc[:, 0].astype(str).to_numpy(), lr.shape[1])
+    lr_row = np.repeat(np.arange(len(lrs)), lr.shape[1])
     lr_node = lr.ravel()
     has_node = pd.notna(lr_node)
-    lr_edges = pd.DataFrame({"edge": lr_edge[has_node], "node": lr_node[has_node].astype(str)}).drop_duplicates()
-
-    gene_edges = pd.DataFrame({"edge": genes, "node": genes})
+    lr_edges = pd.DataFrame({"edge": lr_edge[has_node], "node": lr_node[has_node].astype(str), "row": lr_row[has_node]})
+    lr_edges = lr_edges.drop_duplicates(["edge", "node"])
 
     X = counts.X.tocsr()
     X.sort_indices()
     expressed = (X.data != 0) & ~np.isnan(X.data)
     cell_idx = np.repeat(np.arange(X.shape[0]), np.diff(X.indptr))
-    exp_edges = pd.DataFrame({"edge": genes[X.indices[expressed]], "node": cells[cell_idx[expressed]]})
 
-    edges = pd.concat([lr_edges, gene_edges, exp_edges], ignore_index=True)
+    genes = pd.unique(np.concatenate([count_genes, lr_edges["node"].to_numpy(dtype=str)]))
+    gene_pos = pd.Index(genes)
+    gene_idx = gene_pos.get_indexer(count_genes)
+    L = len(lrs)
+    edge = np.concatenate([lr_edges["row"].to_numpy(), L + gene_idx, L + gene_idx[X.indices[expressed]]])
+    node = np.concatenate([gene_pos.get_indexer(lr_edges["node"].to_numpy(dtype=str)), gene_idx, len(genes) + cell_idx[expressed]])
+    left = outside_nodes(edge, node, L + len(genes), len(genes) + X.shape[0])
+    genes_left = set(genes[left[:len(genes)]])
+    cells_left = left[len(genes):]
+    if left.any():
+        warnings.warn(f"{int(cells_left.sum())} cells and {len(genes_left)} genes are not connected to the rest of the hypergraph and are "
+                      "left out")
+        lr_edges = lr_edges.loc[~lr_edges["node"].isin(genes_left)]
+        expressed = expressed & ~cells_left[cell_idx]
+
+    gene_kept = np.array([g not in genes_left for g in count_genes], dtype=bool)
+    gene_edges = pd.DataFrame({"edge": count_genes[gene_kept], "node": count_genes[gene_kept]})
+    exp_edges = pd.DataFrame({"edge": count_genes[X.indices[expressed]], "node": cells[cell_idx[expressed]]})
+
+    edges = pd.concat([lr_edges[["edge", "node"]], gene_edges, exp_edges], ignore_index=True)
     edges["weight"] = 1
 
     if outfile is not None:
         utils.check_outfile(outfile)
         edges.to_csv(outfile, index=False)
     return edges
+
+
+def outside_nodes(edge, node, n_edge, n_node):
+    """Find the nodes outside the largest connected part of a hypergraph
+
+    `outside_nodes` returns which nodes are in a hyperedge with another node but not in the largest connected part
+
+    This function takes the (hyperedge, node) memberships as 0-based integer arrays and the numbers of hyperedges and nodes. Only
+    hyperedges of at least two distinct nodes join nodes. Parts are compared by their nodes in such hyperedges; of equally large
+    parts the one holding the lowest node index is kept, as the R package's which.max over its component labels does.
+
+    Args:
+        edge: An integer array of hyperedge indices
+        node: An integer array of node indices
+        n_edge: An integer number of hyperedges
+        n_node: An integer number of nodes
+    Returns:
+        A boolean array, one per node
+    """
+    pairs = np.unique(np.asarray(edge, dtype=np.int64) * (n_node + 1) + np.asarray(node, dtype=np.int64))
+    e = pairs // (n_node + 1)
+    v = pairs % (n_node + 1)
+    linked = np.bincount(e, minlength=n_edge)[e] >= 2
+    in_graph = np.zeros(n_node, dtype=bool)
+    in_graph[v[linked]] = True
+    if not in_graph.any():
+        return in_graph
+    G = scipy.sparse.coo_matrix((np.ones(int(linked.sum())), (v[linked], n_node + e[linked])), shape=(n_node + n_edge, n_node + n_edge))
+    n_comp, label = scipy.sparse.csgraph.connected_components(G, directed=False)
+    label = label[:n_node]
+    first = np.full(n_comp, n_node, dtype=np.int64)
+    np.minimum.at(first, label[in_graph], np.flatnonzero(in_graph))
+    size = np.bincount(label[in_graph], minlength=n_comp)
+    best = np.lexsort((first, -size))[0]
+
+    return in_graph & (label != best)
 
 
 def hyperedge_incidence(hyperedges):
@@ -131,7 +192,7 @@ class Adjacency:
         return None
 
 
-def generate_adjacency_matrix(hyperedges, outfile="3.adj.npz"):
+def generate_adjacency_matrix(hyperedges, *, outfile="3.adj.npz"):
     """Generate adjacency matrix of hypergraph
 
     `generate_adjacency_matrix` returns the adjacency matrix of the hypergraph

@@ -166,6 +166,11 @@ class DenseInfluence:
         return None
 
 
+def check_restart(r):
+    if isinstance(r, bool) or not (isinstance(r, (int, float, np.integer, np.floating)) and 0 < r <= 1):
+        raise ValueError("r must be one number in (0, 1]")
+
+
 def check_rcond(rcond):
     if rcond < np.finfo(np.float64).eps:
         raise ValueError(f"system is computationally singular: reciprocal condition number = {rcond:g}")
@@ -243,10 +248,10 @@ def influence_factors(adj, rs, r):
     return Influence(H, rs, delta, Zt, r, adj.nodes)
 
 
-def generate_infMat(adj, r=0.5, method="woodbury", outfile="4.infMat.npz"):
+def generate_inf_mat(adj, *, r=0.5, method=None, threads=None, outfile="4.inf_mat.npz"):
     """Calculate influence matrix of hypergraph
 
-    `generate_infMat` returns the influence matrix of the hypergraph
+    `generate_inf_mat` returns the influence matrix of the hypergraph
 
     This function takes an adjacency and returns its influence matrix by heat diffusion (a random walk with restart),
     r (I - (1 - r) adj / D)^-1 with D the row sums of adj. Three methods give the same matrix up to rounding (about 1e-15
@@ -261,19 +266,21 @@ def generate_infMat(adj, r=0.5, method="woodbury", outfile="4.infMat.npz"):
     Args:
         adj: An Adjacency from generate_adjacency_matrix
         r: A double in (0, 1] representing the restart probability
-        method: A string naming the method: "woodbury", "lu" or "chol"
+        method: A string naming the method: "woodbury", "lu" or "chol"; None (the default) is "woodbury"
+        threads: A number of threads for "woodbury", None for one per physical core; the matrix does not depend on it
         outfile: A string naming the output file (npz), or None to write none
     Returns:
         An Influence (method "woodbury", unless there are at least as many hyperedges as nodes) or a DenseInfluence
     """
+    if method is None:
+        method = "woodbury"
     if method not in ("woodbury", "lu", "chol"):
         raise ValueError("method must be \"woodbury\", \"lu\" or \"chol\"")
     if not isinstance(adj, hypergraph.Adjacency):
         raise TypeError("adj must be an Adjacency from generate_adjacency_matrix")
     if len(adj.nodes) == 0:
         raise ValueError("the adjacency matrix has no nodes: no ligand or receptor gene is expressed in any cell")
-    if not (np.isscalar(r) and 0 < r <= 1):
-        raise ValueError("r must be one number in (0, 1]")
+    check_restart(r)
     H = adj.H
     rs = H @ np.asarray(H.sum(axis=0)).ravel() - np.asarray(H.multiply(H).sum(axis=1)).ravel()
     if not np.all(np.isfinite(rs)):
@@ -282,18 +289,19 @@ def generate_infMat(adj, r=0.5, method="woodbury", outfile="4.infMat.npz"):
         raise ValueError("every node of adj needs neighbours (positive row sums)")
 
     if method == "woodbury" and H.shape[1] < H.shape[0]:
-        infMat = influence_factors(adj, rs, r)
+        numba.set_num_threads(utils.get_threads(threads))
+        inf_mat = influence_factors(adj, rs, r)
     elif method == "lu":
-        infMat = DenseInfluence(solve_lu(adj.to_dense(), rs, r), adj.nodes)
+        inf_mat = DenseInfluence(solve_lu(adj.to_dense(), rs, r), adj.nodes)
     else:
-        infMat = DenseInfluence(solve_chol(adj.to_dense(), rs, r), adj.nodes)
+        inf_mat = DenseInfluence(solve_chol(adj.to_dense(), rs, r), adj.nodes)
 
     if outfile is not None:
-        infMat.save(outfile)
-    return infMat
+        inf_mat.save(outfile)
+    return inf_mat
 
 
-def load_infMat(path):
+def load_inf_mat(path):
     f = np.load(path)
     if str(f["kind"]) == "dense":
         return DenseInfluence(f["F"], f["nodes"])

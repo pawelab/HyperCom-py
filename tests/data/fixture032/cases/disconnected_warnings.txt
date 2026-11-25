@@ -1,0 +1,1 @@
+2 cells and 2 genes are not connected to the rest of the hypergraph and are left out

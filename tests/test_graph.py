@@ -1,4 +1,4 @@
-"""Steps 0-5 against the R package's fixture (handwritten b999a01): equal, or the influence matrix within INFMAT_RTOL"""
+"""Steps 0-5 against the R package: handwritten's (b999a01) graph steps and R 0.3.2's influence matrix and metadata"""
 import os
 
 import numpy as np
@@ -6,7 +6,7 @@ import pandas as pd
 import pytest
 
 import hypercom
-from conftest import FIXTURE, INFMAT_RTOL, max_rel, read_dense, read_sparse, read_table
+from conftest import FIXTURE, FIXTURE032, INFMAT_RTOL, max_rel, read_dense, read_sparse, read_table
 
 
 def test_filter_counts(fixture_steps):
@@ -17,14 +17,14 @@ def test_filter_counts(fixture_steps):
     assert np.array_equal(got.X.toarray(), M.toarray())
 
 
-def test_lrs(fixture_steps):
-    want = read_table(os.path.join(FIXTURE, "lrs.csv"))
-    got = fixture_steps["lrs"]
-    pd.testing.assert_frame_equal(got.reset_index(drop=True), want, check_dtype=False)
+@pytest.mark.parametrize("folder", [FIXTURE, FIXTURE032])
+def test_lrs(fixture_steps, folder):
+    want = read_table(os.path.join(folder, "lrs.csv"))
+    pd.testing.assert_frame_equal(fixture_steps["lrs"].reset_index(drop=True).astype(object), want.astype(object), check_dtype=False)
 
 
 def test_hyperedges(fixture_steps):
-    want = read_table(os.path.join(FIXTURE, "hyperedges.csv"))
+    want = read_table(os.path.join(FIXTURE032, "hyperedges.csv"))
     got = fixture_steps["hyperedges"]
     assert list(got["edge"]) == list(want["edge"])
     assert list(got["node"]) == list(want["node"])
@@ -39,45 +39,64 @@ def test_adjacency(fixture_steps):
     assert np.array_equal(adj.to_dense(), want)
 
 
+def test_inf_mat_is_r032(fixture_steps):
+    want, rows, cols = read_dense(os.path.join(FIXTURE032, "infMat"))
+    got = fixture_steps["inf_mat"]
+    assert list(got.nodes) == list(rows)
+    assert np.array_equal(got.to_dense(), want)
+
+
 @pytest.mark.parametrize("method", ["woodbury", "chol", "lu"])
-def test_infmat(fixture_steps, method):
+def test_inf_mat_methods_vs_handwritten(fixture_steps, method):
     want, rows, cols = read_dense(os.path.join(FIXTURE, "infMat"))
-    got = hypercom.generate_infMat(fixture_steps["adj"], method=method, outfile=None)
+    got = hypercom.generate_inf_mat(fixture_steps["adj"], method=method, outfile=None)
     assert list(got.nodes) == list(rows)
     assert max_rel(got.to_dense(), want) <= INFMAT_RTOL
 
 
-def test_infmat_restart(fixture_steps):
+def test_inf_mat_restart(fixture_steps):
     want, rows, cols = read_dense(os.path.join(FIXTURE, "infMat_r03"))
-    got = hypercom.generate_infMat(fixture_steps["adj"], r=0.3, outfile=None)
+    got = hypercom.generate_inf_mat(fixture_steps["adj"], r=0.3, outfile=None)
     assert max_rel(got.to_dense(), want) <= INFMAT_RTOL
 
 
-def test_infmat_rows_sum_to_one(fixture_steps):
-    F = fixture_steps["infMat"].to_dense()
+def test_inf_mat_threads_and_rows(fixture_steps):
+    F = fixture_steps["inf_mat"].to_dense()
     assert np.allclose(F.sum(axis=1), 1, atol=1e-12)
+    assert np.array_equal(hypercom.generate_inf_mat(fixture_steps["adj"], threads=1, outfile=None).to_dense(), F)
 
 
-@pytest.mark.parametrize("name,group,keep", [("metadata", "condition", None), ("metadata_none", None, None),
-                                             ("metadata_keep", "condition", ["celltype", "UMAP_1"])])
-def test_metadata(fixture_inputs, fixture_steps, name, group, keep):
+@pytest.mark.parametrize("r", [0, 1.5, True, "0.5"])
+def test_bad_restart(fixture_steps, r):
+    with pytest.raises(ValueError, match="r must be"):
+        hypercom.generate_inf_mat(fixture_steps["adj"], r=r, method="lu", outfile=None)
+
+
+@pytest.mark.parametrize("name,group", [("metadata", "condition"), ("metadata_none", None)])
+def test_metadata(fixture_inputs, fixture_steps, name, group):
     counts, metadata, lrdb = fixture_inputs
-    want = read_table(os.path.join(FIXTURE, name + ".csv"))
-    got = hypercom.generate_metadata(fixture_steps["infMat"], metadata, sample="sample", group=group, keep=keep, outfile=None)
+    want = read_table(os.path.join(FIXTURE032, name + ".csv"))
+    got = hypercom.generate_metadata(fixture_steps["inf_mat"], metadata, sample="sample", group=group, outfile=None)
     assert list(got.columns) == list(want.columns)
-    for col in ["cell", "sample", "group", "celltype"]:
-        if col in want.columns:
-            assert list(got[col].astype(str)) == list(want[col])
-    if "UMAP_1" in want.columns:
-        g = pd.to_numeric(got["UMAP_1"], errors="coerce")
-        w = pd.to_numeric(want["UMAP_1"], errors="coerce")
-        assert max_rel(g, w) <= 1e-14
+    assert (got.astype(str).to_numpy() == want.astype(str).to_numpy()).all()
+
+
+def test_metadata_keep_vs_handwritten(fixture_inputs, fixture_steps):
+    counts, metadata, lrdb = fixture_inputs
+    want = read_table(os.path.join(FIXTURE, "metadata_keep.csv"))
+    got = hypercom.generate_metadata(fixture_steps["inf_mat"], metadata, sample="sample", group="condition", keep=["celltype", "UMAP_1"],
+                                     outfile=None)
+    assert list(got.columns) == list(want.columns)
+    assert list(got["celltype"].astype(str)) == list(want["celltype"])
+    cells = got["sample"].astype(str) != "gene"
+    assert max_rel(got.loc[cells, "UMAP_1"], want.loc[cells, "UMAP_1"].astype(float)) <= 1e-14
+    assert got.loc[~cells, "UMAP_1"].isna().all()
 
 
 def test_saved_objects_round_trip(fixture_steps, tmp_path):
     adj = fixture_steps["adj"]
     adj.save(tmp_path / "adj.npz")
     assert np.array_equal(hypercom.load_adjacency(tmp_path / "adj.npz").to_dense(), adj.to_dense())
-    infMat = fixture_steps["infMat"]
-    infMat.save(tmp_path / "inf.npz")
-    assert np.array_equal(hypercom.load_infMat(tmp_path / "inf.npz").to_dense(), infMat.to_dense())
+    inf_mat = fixture_steps["inf_mat"]
+    inf_mat.save(tmp_path / "inf.npz")
+    assert np.array_equal(hypercom.load_inf_mat(tmp_path / "inf.npz").to_dense(), inf_mat.to_dense())

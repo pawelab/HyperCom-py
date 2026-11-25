@@ -1,9 +1,11 @@
 """Shared helpers: counts input, thread counts, node lookup"""
 import os
+import warnings
 
 import numba
 import numpy as np
 import pandas as pd
+import psutil
 import scipy.sparse
 
 
@@ -43,20 +45,45 @@ def get_threads(threads=None):
 
     `get_threads` returns the number of threads to use
 
-    This function takes the threads argument and returns it, or every core numba may use when it is None.
+    This function takes the threads argument and returns it, or one thread per physical core when it is None, never more than the
+    cores numba may use (NUMBA_NUM_THREADS, which a cluster job or container sets to its allocation); a number above them warns and
+    uses them all. Results do not depend on it.
 
     Args:
-        threads: An integer number of threads of at least 1, or None for all cores
+        threads: A number of threads of at least 1, or None for one per physical core
     Returns:
         An integer number of threads
     """
     available = numba.config.NUMBA_NUM_THREADS
-    if threads is None:
-        return available
-    if not isinstance(threads, (int, np.integer)) or threads < 1:
-        raise ValueError("threads must be one integer of at least 1")
+    if threads is not None:
+        if isinstance(threads, bool) or not isinstance(threads, (int, float, np.integer, np.floating)) or np.isnan(threads):
+            raise ValueError("threads must be one number")
+        if threads < 1:
+            raise ValueError("threads must be at least 1")
+        if int(threads) > available:
+            warnings.warn(f"threads={threads} is more than the {available} available cores: using {available}")
+        return int(min(int(threads), available))
+    physical = psutil.cpu_count(logical=False)
 
-    return int(min(threads, available))
+    return int(min(available, physical)) if physical else int(available)
+
+
+def check_flag(x, name):
+    if not isinstance(x, (bool, np.bool_)):
+        raise ValueError(f"{name} must be True or False")
+
+    return None
+
+
+def check_outdir(outdir):
+    if outdir is None:
+        return None
+    if not isinstance(outdir, (str, os.PathLike)):
+        raise ValueError("outdir must be one string naming the output directory, or None to write no files")
+    if os.path.exists(outdir) and not os.path.isdir(outdir):
+        raise ValueError(f"outdir names a file, not a directory: {outdir}")
+
+    return None
 
 
 def node_positions(names, nodes):

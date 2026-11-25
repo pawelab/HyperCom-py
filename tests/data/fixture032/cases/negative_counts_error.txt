@@ -1,0 +1,1 @@
+counts has negative values (scaled data?): give raw or normalized counts; HyperCom uses whether each gene is above 0 in each cell

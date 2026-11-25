@@ -1,0 +1,215 @@
+"""Cache of prioritize_lr: the priority terms of the pairs scored so far and the term bounds of the pairs screened so far, so that a
+stopped run continues where it stopped
+
+As the R package's R/cache.R, in files Python reads without pickle (npz): fingerprint.npz (format, version, kernel, kind of influence
+matrix, node names, the metadata's cell / sample / group, adjacency and influence values between 16 spread nodes, run token),
+background.npz, terms.npz, bounds.npz. Files are written as .tmp and renamed. A cache from other inputs, another kernel or another
+version, or a damaged one, is moved to <dir>.old with a warning; a failed write warns and the run goes on without the cache.
+R and Python caches do not mix.
+"""
+import os
+import shutil
+import time
+import warnings
+
+import numpy as np
+import pandas as pd
+
+FORMAT = 1
+FILES = ["fingerprint.npz", "background.npz", "terms.npz", "bounds.npz"]
+
+
+class Cache:
+    """An open cache: its folder, fingerprint, the terms (dataframe by pair key), bounds (lo, hi dataframes) and background"""
+
+    def __init__(self, dir, fingerprint, terms=None, bounds=None, background=None):
+        self.dir = dir
+        self.fingerprint = fingerprint
+        self.terms = terms
+        self.bounds = bounds
+        self.background = background
+        self.saved = False
+        self.failed = False
+
+    @property
+    def on(self):
+        return not self.failed
+
+    def stored(self, what):
+        """The cached terms ({"terms": df}) or bounds ({"lo": df, "hi": df}), or None when off or empty"""
+        if not self.on:
+            return None
+        if what == "terms":
+            return None if self.terms is None else {"terms": self.terms}
+
+        return self.bounds
+
+    def term_rows(self, keys):
+        """The row of each pair key in the cached terms, -1 for pairs not in them"""
+        if not self.on or self.terms is None:
+            return np.full(len(keys), -1, dtype=np.int64)
+
+        return pd.Index(self.terms.index).get_indexer(keys)
+
+    def write_rows(self, what, out, keys, done, other):
+        """Save the terms or bounds of the pairs done so far (one row per distinct key), after the cached rows of other calls"""
+        keep = done & ~pd.Index(keys).duplicated()
+        idx = [k for k, x in zip(keys, keep) if x]
+        rows = {p: pd.DataFrame(m[keep], index=idx) for p, m in out.items()}
+        if other is not None:
+            rows = {p: pd.concat([other[p], rows[p]]) for p in rows}
+
+        return self.write(what, rows["terms"] if what == "terms" else rows)
+
+    def write(self, what, x):
+        done = self.saved or self.save()
+        self.saved = done
+        if done:
+            token = self.fingerprint["token"]
+            if what == "terms":
+                done = write_file(self.dir, "terms.npz", token=token, keys=np.asarray(x.index, dtype=str), terms=x.to_numpy())
+            else:
+                done = write_file(self.dir, "bounds.npz", token=token, keys=np.asarray(x["lo"].index, dtype=str), lo=x["lo"].to_numpy(),
+                                  hi=x["hi"].to_numpy())
+        if done:
+            setattr(self, what, x)
+        else:
+            self.failed = True
+
+        return done
+
+    def save(self):
+        os.makedirs(self.dir, exist_ok=True)
+        done = write_file(self.dir, "fingerprint.npz", **self.fingerprint)
+        if done and self.background is not None:
+            bg = self.background
+            done = write_file(self.dir, "background.npz", columns=np.asarray(bg.columns, dtype=str),
+                              values=bg.to_numpy(dtype=str))
+
+        return done
+
+
+def cache_fingerprint(adj, inf_mat, metadata, kernel_type="exact"):
+    """What a cache must have been made from: format, version, kernel, inputs (names, labels, and a probe of adj and inf_mat)"""
+    from hypercom import __version__
+    nodes = np.asarray(inf_mat.nodes, dtype=str)
+    probe = np.unique(np.round(np.linspace(0, len(nodes) - 1, 16)).astype(np.int64))
+
+    return {"format": np.int64(FORMAT), "version": np.str_(__version__), "kernel": np.str_(kernel_type),
+            "kind": np.str_(type(inf_mat).__name__), "nodes": nodes,
+            "cell": metadata["cell"].astype(str).to_numpy(dtype=str), "sample": metadata["sample"].astype(str).to_numpy(dtype=str),
+            "group": metadata["group"].astype(str).to_numpy(dtype=str),
+            "adj": np.asarray(adj.block(probe, probe), dtype=np.float64), "inf_mat": np.asarray(inf_mat.block(probe, probe), dtype=np.float64)}
+
+
+def same_fingerprint(old, new):
+    if old is None or set(old) - {"token"} != set(new) - {"token"}:
+        return False
+    for k in new:
+        if k in ("token", "inf_mat"):
+            continue
+        a = np.asarray(old[k])
+        b = np.asarray(new[k])
+        if a.shape != b.shape or a.dtype.kind != b.dtype.kind or not np.array_equal(a, b):
+            return False
+    tolerance = 1e-10 if str(new["kind"]) == "Influence" else 0
+
+    return old["inf_mat"].shape == new["inf_mat"].shape and np.allclose(old["inf_mat"], new["inf_mat"], rtol=tolerance, atol=0)
+
+
+def cache_mismatch(old, new):
+    def words(kernel_type):
+        return "the exact kernels" if kernel_type == "exact" else "memory mode"
+    if old is not None and "kernel" in old and (str(old["kernel"]) == "exact") != (str(new["kernel"]) == "exact"):
+        if same_fingerprint({**old, "kernel": new["kernel"]}, new):
+            return (f"was made with {words(str(old['kernel']))} but this run uses {words(str(new['kernel']))} (it follows memory_gb "
+                    "and the computer's memory),")
+
+    return "was made from other inputs, or is damaged,"
+
+
+def open_cache(dir, adj, inf_mat, metadata, kernel_type="exact"):
+    """Open the cache of a run: reuse what a run of the same inputs saved, else move it aside
+
+    Args:
+        dir: A string naming the cache folder
+        adj: An Adjacency
+        inf_mat: An Influence or DenseInfluence
+        metadata: A dataframe from generate_metadata
+        kernel_type: "exact" or "memory"
+    Returns:
+        A Cache
+    """
+    fingerprint = cache_fingerprint(adj, inf_mat, metadata, kernel_type)
+    for name in FILES:
+        remove(os.path.join(dir, name + ".tmp"))
+    old = read_file(dir, "fingerprint.npz")
+    terms = bounds = background = None
+    if same_fingerprint(old, fingerprint):
+        token = str(old["token"])
+        fingerprint["token"] = np.str_(token)
+        saved = read_file(dir, "terms.npz")
+        if saved is not None and str(saved.get("token")) == token:
+            terms = pd.DataFrame(saved["terms"], index=saved["keys"])
+        saved = read_file(dir, "bounds.npz")
+        if saved is not None and str(saved.get("token")) == token:
+            bounds = {"lo": pd.DataFrame(saved["lo"], index=saved["keys"]), "hi": pd.DataFrame(saved["hi"], index=saved["keys"])}
+        saved = read_file(dir, "background.npz")
+        if saved is not None:
+            background = pd.DataFrame(saved["values"], columns=saved["columns"])
+    else:
+        fingerprint["token"] = np.str_(f"{os.getpid()}-{time.time():.17g}")
+        if any(os.path.exists(os.path.join(dir, name)) for name in FILES):
+            aside = dir.rstrip("/\\") + ".old"
+            shutil.rmtree(aside, ignore_errors=True)
+            try:
+                os.replace(dir, aside)
+            except OSError:
+                for name in FILES:
+                    remove(os.path.join(dir, name))
+                aside = None
+            warnings.warn(f"the cache in {dir} {cache_mismatch(old, fingerprint)} and is not used"
+                          + (f"; it is moved to {aside} (rename it back to continue the run it belongs to)" if aside else ""))
+
+    return Cache(dir, fingerprint, terms, bounds, background)
+
+
+def close_cache(dir):
+    """Remove the cache's files, and its folder when nothing else is in it"""
+    for name in FILES:
+        remove(os.path.join(dir, name))
+        remove(os.path.join(dir, name + ".tmp"))
+    if os.path.isdir(dir) and len(os.listdir(dir)) == 0:
+        shutil.rmtree(dir, ignore_errors=True)
+
+
+def remove(f):
+    try:
+        os.remove(f)
+    except OSError:
+        pass
+
+
+def read_file(dir, name):
+    f = os.path.join(dir, name)
+    if not os.path.exists(f):
+        return None
+    try:
+        with np.load(f, allow_pickle=False) as z:
+            return {k: z[k] for k in z.files}
+    except (OSError, ValueError, KeyError, EOFError):
+        return None
+
+
+def write_file(dir, name, **arrays):
+    f = os.path.join(dir, name)
+    tmp = f + ".tmp"
+    try:
+        with open(tmp, "wb") as fh:
+            np.savez(fh, **arrays)
+        os.replace(tmp, f)
+        return True
+    except OSError:
+        remove(tmp)
+        warnings.warn(f"could not write the cache file {f}; scoring goes on without the cache")
+        return False

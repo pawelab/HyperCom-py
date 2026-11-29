@@ -2,7 +2,6 @@
 import os
 import warnings
 
-import numba
 import numpy as np
 import pandas as pd
 import psutil
@@ -40,21 +39,29 @@ def read_counts(counts, layer=None):
     return X, cells, genes
 
 
+def available_cores():
+    """The logical cores this process may run on (its CPU affinity where the system tells, else all)"""
+    try:
+        return max(1, len(psutil.Process().cpu_affinity()))
+    except (AttributeError, NotImplementedError, psutil.Error):
+        return max(1, os.cpu_count() or 1)
+
+
 def get_threads(threads=None):
     """Choose the number of threads
 
     `get_threads` returns the number of threads to use
 
     This function takes the threads argument and returns it, or one thread per physical core when it is None, never more than the
-    cores numba may use (NUMBA_NUM_THREADS, which a cluster job or container sets to its allocation); a number above them warns and
-    uses them all. Results do not depend on it.
+    cores this process may use (its CPU affinity, which a cluster job or container sets to its allocation); a number above them warns
+    and uses them all. Results do not depend on it.
 
     Args:
         threads: A number of threads of at least 1, or None for one per physical core
     Returns:
         An integer number of threads
     """
-    available = numba.config.NUMBA_NUM_THREADS
+    available = available_cores()
     if threads is not None:
         if isinstance(threads, bool) or not isinstance(threads, (int, float, np.integer, np.floating)) or np.isnan(threads):
             raise ValueError("threads must be one number")

@@ -11,7 +11,7 @@ from hypercom import terms as terms_step
 MARGIN = 1e-12
 
 
-def screen_grids(inf_mat, layout, ligands, receptors, threads=1, backend="cpu"):
+def screen_grids(inf_mat, layout, ligands, receptors, threads=1, backend="cpu", keep_ids=False):
     """Bound the sender and receiver scores of cell grids
 
     `screen_grids` returns lower and upper bounds of the sender and receiver scores of cells for ligand and receptor subunit pairs,
@@ -24,6 +24,8 @@ def screen_grids(inf_mat, layout, ligands, receptors, threads=1, backend="cpu"):
         receptors: A list of strings of receptor subunit names
         threads: An integer number of threads
         backend: A string, "cpu" or "gpu"
+        keep_ids: A boolean of whether to keep the CPU kernel's bucket ids for the next call (freed by screen_cpu.release), as new
+            memory is slow to first touch
     Returns:
         A dict of four cell x grid arrays, sender_lo, sender_hi, receiver_lo and receiver_hi, rows in metadata cell order
     """
@@ -33,12 +35,12 @@ def screen_grids(inf_mat, layout, ligands, receptors, threads=1, backend="cpu"):
     A, B, lig, rec = score.grid_inputs(inf_mat, layout, ligands, receptors)
     if layout.lam is not None:
         from hypercom import f2
-        sb = f2.screen_lambda(layout, A, B, lig, rec, threads, backend)
+        sb = f2.screen_lambda(layout, A, B, lig, rec, threads, backend, keep_ids)
     elif backend == "gpu":
         from hypercom import kernel_gpu
         sb = kernel_gpu.screen_grids_gpu(layout, A, B, lig, rec, threads)
     else:
-        sb = screen_cpu.screen_blocks(layout, A, B, lig, rec, threads)
+        sb = screen_cpu.screen_blocks(layout, A, B, lig, rec, threads, keep_ids)
 
     return {k: v[layout.order] for k, v in sb.items()}
 

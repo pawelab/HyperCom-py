@@ -70,7 +70,7 @@ __device__ __forceinline__ u64 entry_key(int mode, const double *F, const unsign
                                          i64 jj, const double *a, const double *b, int net, const i64 *c1, const i64 *c2, i64 sgn){
   if(ii == jj) return 0ULL;
   if(mode == 1) return ((u64) (c1[st + ii] + c2[st + jj] + sgn * lam_value(lam, t0, ii, jj))) ^ SIGN;
-  const double f = F[off + ii * s + jj];
+  const double f = F[off + jj * s + ii];
   const double v = net ? f : __ddiv_rn(__dmul_rn(a[st + ii], b[st + jj]), f);
   const u64 u = (u64) __double_as_longlong(v);
   return skipped_bits(u) ? 0ULL : flip_key(u);

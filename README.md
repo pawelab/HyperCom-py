@@ -4,6 +4,16 @@ Python port of [HyperCom](https://github.com/pawelab/HyperCom), a hypergraph met
 (Moy and Przytycki, 2026, doi:10.64898/2026.09.30.755742), for scanpy / AnnData users. It follows R HyperCom 0.3.2 and gives its
 results: the same scores, p-values and ranking, bit for bit. Status: development version, not released.
 
+## Install
+
+| how | command |
+|---|---|
+| a wheel (Windows x64, Linux x86-64 / aarch64, macOS; Python 3.10+) from a release of this repository | `pip install hypercom-<version>-<tag>.whl` |
+| from source (needs a C++17 compiler: MSVC, GCC or clang) | `pip install .` in a clone |
+| with the GPU backend | add `cupy-cuda12x`, or `pip install ".[gpu]"` |
+
+The kernels are R HyperCom's C++, shared with the R package (`csrc/core`, from `pawelab/hypercom-core`).
+
 ## Run it
 
 ```python

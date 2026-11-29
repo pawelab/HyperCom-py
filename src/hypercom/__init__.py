@@ -4,13 +4,6 @@ Python port of the HyperCom R package (github.com/pawelab/HyperCom), following R
 exact scores to the bit), with Python names. `hypercom.run()` runs the whole pipeline, `hypercom.run_scanpy()` runs it on a scanpy
 AnnData.
 """
-import os
-
-# Idle OpenMP threads (numba's parallel loops) sleep instead of spinning between the kernels' stages: spinning threads take the
-# power and memory bandwidth the working ones need (the big-grid kernel ran 21 % faster on 8 P + 8 E cores). Before numba starts
-# its threads; a value the user set is kept.
-os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
-
 from hypercom.data import load_example
 from hypercom.data import load_lrdb
 from hypercom.hypergraph import Adjacency

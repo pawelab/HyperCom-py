@@ -8,10 +8,10 @@ import decimal
 import math
 import time
 
-import numba
 import numpy as np
 import pandas as pd
 
+from hypercom import _core
 from hypercom import kernel
 from hypercom import score
 
@@ -20,35 +20,10 @@ CACHE_BUDGET = 24 << 20
 GRID_ENTRY_BYTES = 10
 
 
-@numba.njit(cache=True, error_model="numpy")
 def r_mean(x):
-    """The mean of a float64 array as R's mean() gives it: the exact sum (compensated) divided once; NaN if any is NaN, empty NaN"""
-    n = len(x)
-    if n == 0:
-        return np.nan
-    hi = 0.0
-    lo = 0.0
-    for k in range(n):
-        v = x[k]
-        s = hi + v
-        bb = s - hi
-        lo += (hi - (s - bb)) + (v - bb)
-        hi = s
-    if not np.isfinite(hi):
-        return hi / n
-    q = hi / n
-    # remainder of (hi + lo) - q n, with q n split exactly (Dekker)
-    c = 134217729.0 * q
-    qh = c - (c - q)
-    ql = q - qh
-    c = 134217729.0 * n
-    nh = c - (c - n)
-    nl = n - nh
-    p = q * n
-    e = ((qh * nh - p) + qh * nl + ql * nh) + ql * nl
-    r = (hi - p) - e + lo
-
-    return q + r / n
+    """The mean of a float64 array as R's mean() gives it: the exact sum (compensated) divided once; NaN if any is NaN, empty NaN
+    (hypercom._core: double-double arithmetic, compiled without fused multiply-adds)"""
+    return _core.r_mean(np.ascontiguousarray(x, dtype=np.float64))
 
 
 def gini_impurity(counts):
@@ -344,14 +319,27 @@ def pair_terms(lrs, run, cached=None, bounds=False, label="real", verbose=False)
     n_grids = len(pair_grids(lig_todo, receptors[todo]))
     size = batch_size(run.threads, len(run.cells), run.sizes, n_grids, 32 if bounds else 16)
     progress = Progress(len(lrs), int(done.sum()), n_grids, pairs_done, verbose)
-    for batch in batch_pairs(lig_todo, receptors[todo], size):
+    try:
+        run_batches(run, lrs, ligands, receptors, subunits, todo, size, bounds, out, keys, done, other, what, cached, progress)
+    finally:
+        if bounds:
+            from hypercom import screen_cpu
+            screen_cpu.release()
+
+    return out
+
+
+def run_batches(run, lrs, ligands, receptors, subunits, todo, size, bounds, out, keys, done, other, what, cached, progress):
+    """The batches of pair_terms: each batch's grids scored (or screened, ids kept from batch to batch), then its pairs' terms"""
+    for batch in batch_pairs([ligands[i] for i in todo], receptors[todo], size):
         rows = todo[batch]
         grids = pair_grids([ligands[i] for i in rows], receptors[rows])
         col = {g: k for k, g in enumerate(grids)}
         layout = run.grid_layout()
         if bounds:
             from hypercom import screen
-            sb = screen.screen_grids(run.inf_mat, layout, [g[0] for g in grids], [g[1] for g in grids], run.threads, run.backend)
+            sb = screen.screen_grids(run.inf_mat, layout, [g[0] for g in grids], [g[1] for g in grids], run.threads, run.backend,
+                                     keep_ids=True)
         else:
             sender, receiver = score.score_grids(run.inf_mat, layout, [g[0] for g in grids], [g[1] for g in grids], run.threads,
                                                  run.backend)
@@ -367,8 +355,6 @@ def pair_terms(lrs, run, cached=None, bounds=False, label="real", verbose=False)
         if cached is not None and cached.on:
             cached.write_rows(what, out, keys, done, other)
         progress.add(len(rows), len(grids))
-
-    return out
 
 
 def calculate_priority(lrs, run, cached=None, verbose=False):

@@ -11,6 +11,11 @@ p_adj and order (priorities to the last bit, but for R's exp rounding 1 in ~2,00
   connected part of the hypergraph are left out with a warning; lrdb checks (`clean_lrdb`); checks of labels and memory before any
   file is written; kept number and boolean metadata columns get NaN on gene rows; R 0.3.1's `load_lrdb("human")` fixes; integer
   rank sums divided once.
+* **The kernels are R's C++** (2026-11-29): grid scoring, screening, the woodbury influence steps and memory mode's tiles come from
+  the shared core of the R package (`csrc/core`, vendored from `pawelab/hypercom-core`), built as the extension `hypercom._core`
+  (nanobind, scikit-build-core). R and Python run the same source, so the same scores on the same computer by construction. **numba
+  is no longer used** (nor `OMP_WAIT_POLICY`); installing from source needs a C++ compiler, wheels are built in GitHub Actions.
+  Memory mode always ranks in 3 passes, as R (no longer 1-3 by `memory_gb`). Results unchanged.
 * **Screening** of background and real pairs with p-values (R's bucket table, so R's bounds and estimates): `exact_priority`.
 * **Memory mode** (log-domain integer keys in tiles, 3 passes) when exact scoring does not fit `memory_gb`.
 * **Resume**: `resume=True` keeps the pairs scored so far in `outdir/6.priority/cache`.

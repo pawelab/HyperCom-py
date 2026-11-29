@@ -1,6 +1,6 @@
 [build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
+requires = ["scikit-build-core>=0.10", "nanobind>=2.0"]
+build-backend = "scikit_build_core.build"
 
 [project]
 name = "hypercom"
@@ -11,7 +11,7 @@ requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{name = "Justin Moy"}, {name = "Pawel Przytycki"}]
-dependencies = ["numpy>=1.24", "scipy>=1.10", "pandas>=2.0", "numba>=0.58", "anndata>=0.9", "psutil>=5.9"]
+dependencies = ["numpy>=1.24", "scipy>=1.10", "pandas>=2.0", "anndata>=0.9", "psutil>=5.9"]
 
 [project.optional-dependencies]
 gpu = ["cupy-cuda12x>=13"]
@@ -20,8 +20,12 @@ test = ["pytest"]
 [project.urls]
 Homepage = "https://github.com/pawelab/HyperCom"
 
-[tool.hatch.build.targets.wheel]
-packages = ["src/hypercom"]
+[tool.scikit-build]
+minimum-version = "build-system.requires"
+build-dir = "build/{wheel_tag}"
+wheel.packages = ["src/hypercom"]
+wheel.py-api = "cp312"
+sdist.include = ["csrc/core/*.h", "csrc/core/CORE_REF"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

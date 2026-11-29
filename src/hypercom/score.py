@@ -12,9 +12,10 @@ class GridLayout:
     """The cells of a grid kernel run and their within-sample blocks
 
     Cells are ordered as the R package orders them (grid_cells): by node position, grouped into samples in the order of the
-    sample's categories (or sorted names). Block s holds F[cells of s, cells of s] row by row at blocks[offsets[s]:] (exact
-    scoring), so the blocks hold the sum of squared sample sizes of doubles; in memory mode `lam` holds the tiles of -ln F instead
-    and blocks is None. `order` gives each metadata cell's position in the layout.
+    sample's categories (or sorted names). Block s holds F[cells of s, cells of s] column by column (R's order) at blocks[offsets[s]:]
+    (exact scoring), so the blocks hold the sum of squared sample sizes of doubles; in memory mode `lam` holds the tiles of -ln F
+    instead and blocks is None. `order` gives each metadata cell's position in the layout; `sample_ids` each layout cell's block
+    from 1 (int32), as the core kernels take it.
     """
 
     def __init__(self, cells, node_idx, sample_codes, sizes):
@@ -24,6 +25,7 @@ class GridLayout:
         self.starts = np.concatenate([[0], np.cumsum(self.sizes)[:-1]]).astype(np.int64)
         self.offsets = np.concatenate([[0], np.cumsum(self.sizes ** 2)[:-1]]).astype(np.int64)
         self.row_sample = np.repeat(np.arange(len(sizes)), sizes).astype(np.int64)
+        self.sample_ids = (self.row_sample + 1).astype(np.int32)
         self.n = int(self.sizes.sum())
         self.total = int((self.sizes ** 2).sum())
         self.sample_codes = sample_codes
@@ -108,7 +110,8 @@ def make_layout(inf_mat, metadata, threads=1, kern=None):
     blocks = np.empty(layout.total, dtype=np.float64)
     for s, m in enumerate(layout.sizes):
         rows = layout.node_idx[layout.starts[s]:layout.starts[s] + m]
-        blocks[layout.offsets[s]:layout.offsets[s] + m * m] = inf_mat.block(rows, rows).ravel()
+        # column-major: entry (i, j) at j m + i, as R and the core read it
+        np.copyto(blocks[layout.offsets[s]:layout.offsets[s] + m * m].reshape(m, m), inf_mat.block(rows, rows).T)
     layout.blocks = blocks
 
     return layout
@@ -118,7 +121,7 @@ def grid_inputs(inf_mat, layout, ligands, receptors):
     """Gather what the grid kernels read besides the blocks
 
     `grid_inputs` returns the values of the cells to the distinct ligands (A) and of the distinct receptors to the cells (B), in layout
-    order, with the column of A and row of B of each grid (-1 for the network grid)
+    order and Fortran (R's column-major) order, with the column of A and row of B of each grid (-1 for the network grid)
 
     Args:
         inf_mat: An Influence or DenseInfluence
@@ -142,7 +145,7 @@ def grid_inputs(inf_mat, layout, ligands, receptors):
     A = inf_mat.block(layout.node_idx, inf_mat.positions(lig_genes)) if lig_genes else np.zeros((layout.n, 0))
     B = inf_mat.block(inf_mat.positions(rec_genes), layout.node_idx) if rec_genes else np.zeros((0, layout.n))
 
-    return np.ascontiguousarray(A), np.ascontiguousarray(B), lig, rec
+    return np.asfortranarray(A), np.asfortranarray(B), lig, rec
 
 
 def check_genes(genes, nodes):

@@ -1,86 +1,26 @@
 """Pipeline step 4: the influence matrix (methods woodbury, lu, chol; woodbury kept as its factors)
 
-The woodbury factors and blocks follow the R package's src/influence.cpp loop for loop: every entry is summed over its node's
-hyperedges in ascending order, so entries that are equal in exact arithmetic (cells with the same genes) come out equal to the bit,
-and exactly tied scores stay tied as in R. BLAS products would round them differently by position and break those ties.
+The woodbury factors and blocks are the R package's, from the shared C++ core (hypercom._core; src/core/influence.h): every entry is
+summed over its node's hyperedges in ascending order, so entries that are equal in exact arithmetic (cells with the same genes) come
+out equal to the bit, and exactly tied scores stay tied as in R. BLAS products would round them differently by position and break
+those ties. The inverse of the hyperedge matrix is scipy's LAPACK (dpotrf, dpocon, dpotri), as R's is its own.
 """
-import numba
 import numpy as np
 import scipy.linalg
 import scipy.linalg.lapack
 import scipy.sparse
 
+from hypercom import _core
 from hypercom import hypergraph
 from hypercom import utils
 
 
-@numba.njit(cache=True, error_model="numpy")
-def woodbury_delta(nptr, nh, rs, c):
-    n = len(rs)
-    delta = np.empty(n)
-    for i in range(n):
-        sq = 0.0
-        for k in range(nptr[i], nptr[i + 1]):
-            sq += nh[k] * nh[k]
-        delta[i] = rs[i] + c * sq
-
-    return delta
-
-
-@numba.njit(parallel=True, cache=True, error_model="numpy")
-def woodbury_c(hp, hi, hx, nptr, nedge, nh, delta, c, E):
-    Ct = np.zeros((E, E))
-    for f in numba.prange(E):
-        col = Ct[f]
-        for k in range(hp[f], hp[f + 1]):
-            i = hi[k]
-            yf = hx[k] / delta[i]
-            for q in range(nptr[i], nptr[i + 1]):
-                if nedge[q] >= f:
-                    col[nedge[q]] += nh[q] * yf
-        for e in range(f, E):
-            col[e] = (1.0 if e == f else 0.0) - c * col[e]
-
-    return Ct
-
-
-@numba.njit(parallel=True, cache=True, error_model="numpy")
-def woodbury_z(nptr, nedge, ny, rs, Cinv):
-    n = len(rs)
-    E = Cinv.shape[0]
-    Zt = np.zeros((n, E))
-    for j in numba.prange(n):
-        zc = Zt[j]
-        for k in range(nptr[j], nptr[j + 1]):
-            wj = ny[k] * rs[j]
-            cf = Cinv[nedge[k]]
-            for e in range(E):
-                zc[e] += cf[e] * wj
-
-    return Zt
-
-
-@numba.njit(parallel=True, cache=True, error_model="numpy")
-def fill_block(nptr, nedge, ny, Zc, rows, cols, rs, delta, r):
-    nr = len(rows)
-    nc = len(cols)
-    rc = r * (1 - r)
-    out = np.empty((nr, nc))
-    for ii in numba.prange(nr):
-        i = rows[ii]
-        acc = np.zeros(nc)
-        for k in range(nptr[i], nptr[i + 1]):
-            y = ny[k]
-            ze = Zc[nedge[k]]
-            for jj in range(nc):
-                acc[jj] += y * ze[jj]
-        for jj in range(nc):
-            f = rc * acc[jj]
-            if i == cols[jj]:
-                f += r * rs[i] / delta[i]
-            out[ii, jj] = f
-
-    return out
+def csc_slots(H):
+    """The slots of a node x hyperedge incidence as a CSC matrix (R's dgCMatrix): column pointers, row indices (int32), counts"""
+    Hc = scipy.sparse.csc_matrix(H)
+    Hc.sort_indices()
+    return (np.ascontiguousarray(Hc.indptr, dtype=np.int32), np.ascontiguousarray(Hc.indices, dtype=np.int32),
+            np.ascontiguousarray(Hc.data, dtype=np.float64))
 
 
 class Influence:
@@ -88,18 +28,23 @@ class Influence:
 
     F = r Delta^-1 D + r (1 - r) Y Z, with H the node x hyperedge incidence, D the row sums of the adjacency (rs),
     Delta = D + (1 - r) diag(H H'), Y = H / Delta and Z = C^-1 Y' D (hyperedge x node, kept as its transpose Zt). `block(rows,
-    cols)` makes a dense block, `to_dense()` the whole matrix (nodes squared doubles).
+    cols)` makes a dense block (Fortran order, on `threads` threads), `to_dense()` the whole matrix (nodes squared doubles).
     """
 
-    def __init__(self, H, rs, delta, Zt, r, nodes):
+    def __init__(self, H, rs, delta, Zt, r, nodes, threads=None):
         self.H = H.tocsr()
         self.H.sort_indices()
-        self.rs = np.asarray(rs, dtype=np.float64)
-        self.delta = np.asarray(delta, dtype=np.float64)
-        self.Zt = np.ascontiguousarray(Zt)
+        self.hp, self.hi, self.hx = csc_slots(self.H)
+        self.rs = np.ascontiguousarray(rs, dtype=np.float64)
+        self.delta = np.ascontiguousarray(delta, dtype=np.float64)
+        self.Zt = np.ascontiguousarray(Zt, dtype=np.float64)
         self.r = float(r)
         self.nodes = np.asarray(nodes, dtype=str)
-        self.ny = self.H.data / np.repeat(self.delta, np.diff(self.H.indptr))
+        self.threads = utils.get_threads(threads)
+
+    def core_slots(self):
+        """H's CSC slots and the number of nodes, as the core takes them"""
+        return self.hp, self.hi, self.hx, len(self.nodes)
 
     @property
     def shape(self):
@@ -117,11 +62,12 @@ class Influence:
         return utils.node_positions(list(names), self.nodes)
 
     def block(self, rows, cols):
-        rows = np.asarray(rows, dtype=np.int64)
-        cols = np.asarray(cols, dtype=np.int64)
-        Zc = np.ascontiguousarray(self.Zt[cols].T)
+        rows = np.ascontiguousarray(rows, dtype=np.int32)
+        cols = np.ascontiguousarray(cols, dtype=np.int32)
+        out = np.empty((len(rows), len(cols)), order="F")
+        _core.influence_block(*self.core_slots(), self.rs, self.delta, self.Zt.T, self.r, rows, cols, self.threads, out)
 
-        return fill_block(self.H.indptr, self.H.indices, self.ny, Zc, rows, cols, self.rs, self.delta, self.r)
+        return out
 
     def to_dense(self):
         idx = np.arange(len(self.nodes))
@@ -206,7 +152,7 @@ def solve_chol(A, rs, r):
     return (r * s)[:, None] * Sinv / s[None, :]
 
 
-def influence_factors(adj, rs, r):
+def influence_factors(adj, rs, r, threads=1):
     """Factor the influence matrix through the hyperedges
 
     `influence_factors` returns the influence matrix of a hypergraph as an Influence
@@ -218,20 +164,16 @@ def influence_factors(adj, rs, r):
         adj: An Adjacency
         rs: A numeric array of the row sums of the adjacency
         r: A double between 0 and 1 representing the restart probability
+        threads: An integer number of threads
     Returns:
         An Influence
     """
-    H = adj.H.tocsr()
-    H.sort_indices()
-    Hc = H.tocsc()
-    Hc.sort_indices()
-    E = H.shape[1]
-    c = 1 - r
-    delta = woodbury_delta(H.indptr, H.data, rs, c)
-    ny = H.data / np.repeat(delta, np.diff(H.indptr))
-
-    Ct = woodbury_c(Hc.indptr, Hc.indices, Hc.data, H.indptr, H.indices, H.data, delta, c, E)
-    L = Ct.T
+    N, E = adj.H.shape
+    hp, hi, hx = csc_slots(adj.H)
+    rs = np.ascontiguousarray(rs, dtype=np.float64)
+    delta = np.empty(N)
+    L = np.zeros((E, E), order="F")
+    _core.woodbury_delta_c(hp, hi, hx, N, rs, float(r), threads, delta, L)
     S = np.tril(L) + np.tril(L, -1).T
     anorm = np.abs(S).sum(axis=0).max()
     chol, info = scipy.linalg.lapack.dpotrf(L, lower=1, clean=1)
@@ -242,10 +184,11 @@ def influence_factors(adj, rs, r):
     Cinv, info = scipy.linalg.lapack.dpotri(chol, lower=1)
     if info != 0:
         raise ValueError(f"LAPACK dpotri failed with info {info}")
-    Cinv = np.tril(Cinv) + np.tril(Cinv, -1).T
-    Zt = woodbury_z(H.indptr, H.indices, ny, rs, np.ascontiguousarray(Cinv))
+    Cinv = np.tril(Cinv) + np.tril(Cinv, -1).T  # symmetric: its transpose is the Fortran-ordered copy
+    Zt = np.zeros((N, E))
+    _core.woodbury_z(hp, hi, hx, N, delta, Cinv.T, rs, threads, Zt.T)
 
-    return Influence(H, rs, delta, Zt, r, adj.nodes)
+    return Influence(adj.H, rs, delta, Zt, r, adj.nodes, threads)
 
 
 def generate_inf_mat(adj, *, r=0.5, method=None, threads=None, outfile="4.inf_mat.npz"):
@@ -289,8 +232,7 @@ def generate_inf_mat(adj, *, r=0.5, method=None, threads=None, outfile="4.inf_ma
         raise ValueError("every node of adj needs neighbours (positive row sums)")
 
     if method == "woodbury" and H.shape[1] < H.shape[0]:
-        numba.set_num_threads(utils.get_threads(threads))
-        inf_mat = influence_factors(adj, rs, r)
+        inf_mat = influence_factors(adj, rs, r, utils.get_threads(threads))
     elif method == "lu":
         inf_mat = DenseInfluence(solve_lu(adj.to_dense(), rs, r), adj.nodes)
     else:

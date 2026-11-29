@@ -3,6 +3,12 @@
 Two fixtures from the R package: tests/data/fixture (handwritten b999a01's outputs, code/export_py_refs.R: the graph steps) and
 tests/data/fixture032 (R HyperCom 0.3.2, code/export_py_refs032.R: every step in every mode, plus the cases of the 0.3.x checks).
 The port must give 0.3.2's results bit for bit (wiki python/port.md); the graph steps also match handwritten's.
+
+The influence matrix is the one step whose last bits depend on the computer: the inverse of the hyperedge matrix is LAPACK's
+(scipy's here, R's own there), and the BLAS behind it picks CPU-specific kernels. So the steps after it start from R's influence
+matrix (`inf_mat`: an Influence of R 0.3.2's woodbury factors, code/export_py_factors032.R), bit for bit on any computer; the port's
+own (`inf_mat_py`) equals R's to the bit on the computer the references were made on (set HYPERCOM_REFERENCE_MACHINE=1 there) and
+within INFMAT_RTOL elsewhere.
 """
 import os
 
@@ -18,6 +24,7 @@ FIXTURE = os.path.join(HERE, "data", "fixture")
 FIXTURE032 = os.path.join(HERE, "data", "fixture032")
 CASES = os.path.join(FIXTURE032, "cases")
 INFMAT_RTOL = 1e-12
+REFERENCE_MACHINE = os.environ.get("HYPERCOM_REFERENCE_MACHINE") == "1"
 
 
 def read_names(path):
@@ -100,6 +107,20 @@ def fixture_inputs():
     return counts, metadata.loc[counts.obs_names], lrdb
 
 
+def r_factors(adj):
+    """R 0.3.2's influence matrix of the fixture as an Influence of its woodbury factors"""
+    from hypercom import influence
+    f = lambda name, dtype: np.fromfile(os.path.join(FIXTURE032, "factors_" + name), dtype=dtype)
+    nodes = read_names(os.path.join(FIXTURE032, "factors_nodes.txt"))
+    assert list(nodes) == list(adj.nodes)
+    hp, hi, hx = f("H_p.i32", "<i4"), f("H_i.i32", "<i4"), f("H_x.f64", "<f8")
+    N, E = len(nodes), len(hp) - 1
+    H = scipy.sparse.csc_matrix((hx, hi, hp), shape=(N, E))
+    Zt = f("Z.f64", "<f8").reshape(N, E)  # Z hyperedge x node, column-major
+
+    return influence.Influence(H, f("rs.f64", "<f8"), f("delta.f64", "<f8"), Zt, float(f("r.f64", "<f8")[0]), nodes)
+
+
 @pytest.fixture(scope="session")
 def fixture_steps(fixture_inputs):
     import hypercom
@@ -109,7 +130,8 @@ def fixture_steps(fixture_inputs):
     steps["lrs"] = hypercom.generate_lrs_table(steps["counts"], lrdb, outfile=None)
     steps["hyperedges"] = hypercom.generate_hyperedges(steps["counts"], steps["lrs"], outfile=None)
     steps["adj"] = hypercom.generate_adjacency_matrix(steps["hyperedges"], outfile=None)
-    steps["inf_mat"] = hypercom.generate_inf_mat(steps["adj"], threads=2, outfile=None)
+    steps["inf_mat_py"] = hypercom.generate_inf_mat(steps["adj"], threads=2, outfile=None)
+    steps["inf_mat"] = r_factors(steps["adj"])
     steps["metadata"] = hypercom.generate_metadata(steps["inf_mat"], metadata, sample="sample", group="condition", outfile=None)
 
     return steps

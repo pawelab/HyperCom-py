@@ -1,6 +1,8 @@
-# Wheels of hypercom (the shared C++ core in hypercom._core) for Windows x64, Linux x86-64 / aarch64 and macOS x86-64 / arm64: one
-# per Python 3.10 and 3.11, one stable-ABI wheel for 3.12 and later. Each wheel is installed in a clean environment and passes the
-# CPU tests (GPU tests skip without CuPy). On a tag v*, the wheels and the sdist go to the GitHub release of that tag.
+# Wheels of hypercom (the shared C++ core in hypercom._core) for Windows x64, Linux x86-64 / aarch64 (manylinux_2_28: glibc 2.28+,
+# as current h5py / anndata wheels need) and macOS x86-64 / arm64: one per Python 3.10 and 3.11, one stable-ABI wheel for 3.12 and
+# later. Each wheel is installed in a clean environment and passes the CPU tests (GPU tests skip without CuPy; the port's own
+# influence matrix is checked to 1e-12 there, to the bit only on the computer R's references were made on). On a tag v*, the wheels
+# and the sdist go to the GitHub release of that tag.
 name: wheels
 
 on:
@@ -17,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2022, ubuntu-24.04, macos-13, macos-14]
+        os: [windows-2022, ubuntu-24.04, macos-15-intel, macos-15]
     steps:
       - uses: actions/checkout@v4
       - name: QEMU for Linux aarch64
@@ -30,6 +32,8 @@ jobs:
           CIBW_BUILD: "cp310-* cp311-* cp312-*"
           CIBW_SKIP: "*-musllinux_* *-win32 *_i686"
           CIBW_ARCHS_LINUX: "x86_64 aarch64"
+          CIBW_MANYLINUX_X86_64_IMAGE: "manylinux_2_28"
+          CIBW_MANYLINUX_AARCH64_IMAGE: "manylinux_2_28"
           CIBW_ARCHS_MACOS: "native"
           MACOSX_DEPLOYMENT_TARGET: "11.0"
           CIBW_TEST_REQUIRES: "pytest"

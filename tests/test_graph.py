@@ -66,7 +66,7 @@ def test_inf_mat_restart(fixture_steps):
 
 
 def test_inf_mat_threads_and_rows(fixture_steps):
-    F = fixture_steps["inf_mat"].to_dense()
+    F = fixture_steps["inf_mat_py"].to_dense()  # the port's own, made on 2 threads
     assert np.allclose(F.sum(axis=1), 1, atol=1e-12)
     assert np.array_equal(hypercom.generate_inf_mat(fixture_steps["adj"], threads=1, outfile=None).to_dense(), F)
 

@@ -43,6 +43,11 @@ def differ(a, b):
     return int(np.sum(~((a == b) | (np.isnan(a) & np.isnan(b)))))
 
 
+def differ_text(a, b):
+    """Cells of two tables that differ as text, NaN as "nan" (pandas 3's astype(str) keeps NaN missing, and NaN != NaN)"""
+    return int((a.to_numpy(dtype=object).astype(str) != b.to_numpy(dtype=object).astype(str)).sum())
+
+
 def compare_priority(rows, label, got, want, seconds=np.nan):
     check(rows, f"{label}: pairs out of R's order", int(np.sum(got["interaction"].to_numpy() != want["interaction"].to_numpy())), 0, seconds)
     check(rows, f"{label}: priority max rel", conftest.max_rel(got["priority"], want["priority"].astype(float)), PRIORITY_RTOL)
@@ -72,12 +77,12 @@ def verify(ref, threads, backend):
     res, s = timed(hypercom.run, hypercom.load_lrdb("mouse"), adata, adata.obs, sample="sample", group="condition", prioritize=False,
                    outdir=None, threads=threads, backend=backend, verbose=False)
     lrs = read("lrs.csv")
-    check(rows, "1 lrs differ from R (cells)", int((res.lrs.astype(str).to_numpy() != lrs.astype(str).to_numpy()).sum()), 0, s)
+    check(rows, "1 lrs differ from R (cells)", differ_text(res.lrs, lrs), 0, s)
     F, nodes, _ = conftest.read_dense(os.path.join(ref, "infMat"))
     check(rows, "3 nodes differ", int(np.sum(res.inf_mat.nodes != nodes)), 0)
     check(rows, "4 influence matrix entries differ", differ(res.inf_mat.to_dense(), F), 0)
     md = read("metadata.csv")
-    check(rows, "5 metadata cells differ", int((res.metadata.astype(str).to_numpy() != md.astype(str).to_numpy()).sum()), 0)
+    check(rows, "5 metadata cells differ", differ_text(res.metadata, md), 0)
 
     pairs = {"network": (None, None), "Thbs1_Sdc4": ("Thbs1", ["Sdc4"]), "Tgfb1_Tgfbr1_Tgfbr2": ("Tgfb1", ["Tgfbr1", "Tgfbr2"])}
     for mode, mem in [("exact", None), ("memory", memory_gb)]:

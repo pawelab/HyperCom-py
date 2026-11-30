@@ -35,6 +35,8 @@ jobs:
           CIBW_MANYLINUX_X86_64_IMAGE: "manylinux_2_28"
           CIBW_MANYLINUX_AARCH64_IMAGE: "manylinux_2_28"
           CIBW_ARCHS_MACOS: "native"
+          # Windows: clang-cl through Visual Studio's ClangCL toolset (MSVC's code for the grid kernel is ~7% slower)
+          CIBW_ENVIRONMENT_WINDOWS: CMAKE_GENERATOR="Visual Studio 17 2022" CMAKE_GENERATOR_TOOLSET="ClangCL"
           MACOSX_DEPLOYMENT_TARGET: "11.0"
           CIBW_TEST_REQUIRES: "pytest"
           CIBW_TEST_COMMAND: "pytest -q -p no:cacheprovider {project}/tests"

@@ -12,7 +12,10 @@ results: the same scores, p-values and ranking, bit for bit. Status: development
 | from source (needs a C++17 compiler: MSVC, GCC or clang) | `pip install .` in a clone |
 | with the GPU backend | add `cupy-cuda12x`, or `pip install ".[gpu]"` |
 
-The kernels are R HyperCom's C++, shared with the R package (`csrc/core`, from `pawelab/hypercom-core`).
+The kernels are R HyperCom's C++, shared with the R package (`csrc/core`, from `pawelab/hypercom-core`). Building from source on
+Windows uses MSVC, whose code for the kernels is ~7% slower; the wheels are built with clang-cl. For the same speed from source, add
+Visual Studio's "C++ Clang tools" and set `CMAKE_GENERATOR_TOOLSET=ClangCL` before `pip install .` (`hypercom._core.COMPILER` shows
+which compiler built yours).
 
 ## Run it
 

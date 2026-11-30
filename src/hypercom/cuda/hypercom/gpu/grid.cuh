@@ -491,11 +491,13 @@ extern "C" __global__ void part_smem_bytes(unsigned *out){
 }
 
 // Bucket counts privatized in shared memory: persistent CTAs of 4 x 256 threads (one tile of TR rows per 256) keep the counts of
-// the first SMEM_B buckets as 16-bit pairs (96 KB) and add them to cnt once at the end; higher buckets count in cnt directly. A CTA
+// the first SMEM_B buckets as 16-bit pairs (96 KB by default) and add them to cnt once at the end; higher buckets count in cnt directly. A CTA
 // that sees more than 65535 entries of one bucket overflows a pair: the counts then add up to less than the valid entries (valid),
 // which the caller checks (and counts that grid again with global atomics). Optionally each entry's bucket id (screening) and each
 // row's and column's valid entries (ranking).
+#ifndef SMEM_B
 #define SMEM_B 49152
+#endif
 extern "C" __global__ void __launch_bounds__(1024) count_smem(KEY_ARGS, TILE_ARGS, i64 ntiles, BUCKET_ARGS, int want_ids, int want_cells,
                                                              unsigned *cnt, unsigned short *ids, u64 *row_cnt, u64 *col_cnt, u64 *valid){
   extern __shared__ unsigned sh[];

@@ -85,9 +85,34 @@ def rank_module():
         _rank_module = (mod, sz)
     return _rank_module
 
+BUCKETS = 65536
+SMEM_STEP = 32 << 10
+_device = {}
+
+
+def device():
+    """The card's compute capability (major x 10 + minor), multiprocessors, L2 bytes and the shared memory a block may opt in to
+    (HYPERCOM_GPU_SMEM sets it lower, for tests)"""
+    if not _device:
+        d = cp.cuda.Device()
+        a = d.attributes
+        _device.update(cc=int(d.compute_capability), sms=a["MultiProcessorCount"], l2=a.get("L2CacheSize", 0),
+                       smem=int(os.environ.get("HYPERCOM_GPU_SMEM", 0)) or a["MaxSharedMemoryPerBlockOptin"])
+    return _device
+
+
+def table_bytes(full):
+    """Bytes of a shared-memory bucket table: whole 32 KB steps of a block's shared memory (96 KB of the RTX 5070 Ti's 99 KB, as
+    tuned; 160 KB on an A100, 224 KB on an H100), at most full (every bucket)"""
+    return min(full, device()["smem"] // SMEM_STEP * SMEM_STEP)
+
+
 def nvrtc_options(*extra):
-    """NVRTC options of the grid kernels: C++17, the vendored headers (keys.h) on the include path"""
-    return ("--std=c++17", "-I" + CUDA_DIR) + tuple(extra)
+    """NVRTC options of the grid kernels: C++17, the vendored headers (keys.h) on the include path, the buckets of the shared-memory
+    tables (count_smem's and screen5's 16-bit pairs, screen4's 32-bit counters)"""
+    tables = ("-DSMEM_B=%d" % (table_bytes(2 * BUCKETS) // 2), "-DS4_SMB=%d" % (table_bytes(4 * BUCKETS) // 4),
+              "-DS5_SMB=%d" % (table_bytes(2 * BUCKETS) // 2))
+    return ("--std=c++17", "-I" + CUDA_DIR) + tables + tuple(extra)
 
 
 _module = None
@@ -102,10 +127,11 @@ def module():
 
 
 def gpu_available():
+    """True for a CUDA GPU of compute capability 8.0 or newer (the kernels' shared memory needs 96 KB a block)"""
     if cp is None:
         return False
     try:
-        return cp.cuda.runtime.getDeviceCount() > 0
+        return cp.cuda.runtime.getDeviceCount() > 0 and device()["cc"] >= 80
     except Exception:
         return False
 
@@ -300,15 +326,15 @@ def rank_grid_gpu(layout, g, ka, permute=True):
     return sums[0], sums[1], sums[2], sums[3], total - z
 
 
-SMEM_COUNT = 98304
 _sms = {}
 
 
 def count_grid():
-    """Persistent CTAs of count_smem: one per streaming multiprocessor (96 KB of shared memory each)"""
+    """Persistent CTAs of count_smem: one per streaming multiprocessor (its table's shared memory each: table_bytes)"""
     if "n" not in _sms:
-        _sms["n"] = cp.cuda.Device().attributes["MultiProcessorCount"]
-        module().get_function("count_smem").max_dynamic_shared_size_bytes = SMEM_COUNT
+        _sms["n"] = device()["sms"]
+        _sms["smem"] = table_bytes(2 * BUCKETS)
+        module().get_function("count_smem").max_dynamic_shared_size_bytes = _sms["smem"]
     return _sms["n"]
 
 
@@ -316,10 +342,11 @@ def count_smem(g, ka, bk, cnt, ids=None, row_cnt=None, col_cnt=None, valid=None)
     """Bucket counts of one grid with shared-memory privatized counters (count_smem); ids and row / column counts when given"""
     dummy_u16 = ids if ids is not None else cp.empty(1, dtype=cp.uint16)
     dummy_u64 = cp.empty(1, dtype=cp.uint64)
-    module().get_function("count_smem")((count_grid(),), (1024,), ka + g.tiles() + (np.int64(g.ntiles),) + bk +
+    n = count_grid()
+    module().get_function("count_smem")((n,), (1024,), ka + g.tiles() + (np.int64(g.ntiles),) + bk +
                                         (np.int32(ids is not None), np.int32(row_cnt is not None), cnt, dummy_u16,
                                          row_cnt if row_cnt is not None else dummy_u64, col_cnt if col_cnt is not None else dummy_u64,
-                                         valid), shared_mem=SMEM_COUNT)
+                                         valid), shared_mem=_sms["smem"])
 
 
 def table_batches(layout, g, kargs, G, threads):

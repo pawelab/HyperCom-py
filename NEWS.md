@@ -26,3 +26,6 @@ p_adj and order (priorities to the last bit, but for R's exp rounding 1 in ~2,00
   before 312 s); screening in the same chunks.
 * **Full GPU backend**: exact scoring (keys sorted with their positions, ranks added from sorted order), screening and memory mode on
   the GPU, the CPU's integer sums, so the same results: 20k cells exact 15 s, memory mode 25 s, with p-values 59 s.
+* **GPU parameters from the card** (compute capability 8.0 or newer, RTX 30 series / A100 on): shared-memory bucket tables in whole
+  32 KB steps of a block's shared memory (96 KB on RTX 30-50 cards, as tuned on the RTX 5070 Ti; 160 KB A100, 224 KB H100), L2
+  slices half the L2 cache; older cards run on the CPU.

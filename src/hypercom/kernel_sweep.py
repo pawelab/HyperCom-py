@@ -463,14 +463,24 @@ def launch_plain(store, name, args):
 
 SLICE_BYTES = 24 << 20
 S4_THREADS = 4 * STR
-S4_SMEM = 24576 * 4
+
+
+def s4_smem():
+    """screen4_count's table: 32-bit counters (kernel_gpu.table_bytes)"""
+    return kernel_gpu.table_bytes(4 * MM_STRIDE)
+
+
+def s5_smem():
+    """screen5_count's table: 16-bit counters in pairs"""
+    return kernel_gpu.table_bytes(2 * MM_STRIDE)
 
 
 def slice_default():
-    """Slice bytes: half the card's L2 cache (24 MB on a 48 MB L2; 1.5 MB on an RTX 3060's 3 MB), at most SLICE_BYTES"""
-    l2 = int(cp.cuda.Device().attributes.get("L2CacheSize", 2 * SLICE_BYTES))
+    """Slice bytes: half the card's L2 cache (24 MB on the RTX 5070 Ti's 48 MB, as tuned; 25 MB on an H100's 50 MB), SLICE_BYTES when
+    the card does not say"""
+    l2 = int(kernel_gpu.device()["l2"]) or 2 * SLICE_BYTES
 
-    return max(1 << 20, min(SLICE_BYTES, l2 // 2))
+    return max(1 << 20, l2 // 2)
 
 
 def launch_slices(store, name, G, args, smem=0, per_sm=1, threads=S4_THREADS):
@@ -481,7 +491,7 @@ def launch_slices(store, name, G, args, smem=0, per_sm=1, threads=S4_THREADS):
         fn.max_dynamic_shared_size_bytes = smem
     if smem == 0 and threads == 8 * STR:
         fn.preferred_shared_memory_carveout = 0
-    k = max(1, -(-per_sm * kernel_gpu.count_grid() // G))
+    k = max(1, -(-per_sm * kernel_gpu.device()["sms"] // G))
     slice_bytes = int(os.environ.get("HYPERCOM_GPU_SLICE", 0)) or slice_default()
 
     def launch(ch, values):
@@ -515,9 +525,9 @@ def screen_batch(store, batch, rows, col3, total):
         valid.fill(int((sizes * (sizes - 1)).sum()))
         gargs = (np.int32(Gb), np.int64(batch.n), batch.c1, batch.c2, batch.sgn, params, cellw)
         if version in ("5", "6"):
-            launch_slices(store, "screen5_count", Gb, gargs + (cnt,), S4_SMEM, 1, 8 * STR)
+            launch_slices(store, "screen5_count", Gb, gargs + (cnt,), s5_smem(), 1, 8 * STR)
         elif version == "4":
-            launch_slices(store, "screen4_count", Gb, gargs + (cnt,), S4_SMEM, 1)
+            launch_slices(store, "screen4_count", Gb, gargs + (cnt,), s4_smem(), 1)
         else:
             launch_plain(store, "screen_count", gargs + (cnt,))
     else:
@@ -531,7 +541,7 @@ def screen_batch(store, batch, rows, col3, total):
     if len(bad) and lam3:
         STATS["recount"] = STATS.get("recount", 0) + len(bad)
         c32 = cp.zeros((Gb, MM_STRIDE), dtype=cp.uint32)
-        launch_slices(store, "screen4_count", Gb, gargs + (c32,), S4_SMEM, 1)
+        launch_slices(store, "screen4_count", Gb, gargs + (c32,), s4_smem(), 1)
         cp.cumsum(c32.astype(cp.uint64), axis=1, out=start[:, 1:])
         del c32
         bad = np.flatnonzero(start[:, MM_STRIDE].get() != valid.get())
@@ -867,7 +877,7 @@ def rank_fine4(store, batch, rsum, csum):
     K = int((sizes * (sizes - 1)).sum())
     tick(None)
     cnt = cp.zeros((1, MM_STRIDE), dtype=cp.uint32)
-    launch_slices(store, "screen5_count", 1, gargs + (cnt,), S4_SMEM, 1, 8 * STR)
+    launch_slices(store, "screen5_count", 1, gargs + (cnt,), s5_smem(), 1, 8 * STR)
     cnts = cnt.get().astype(np.int64)
     del cnt
     if int(cnts.sum()) != K:
@@ -1041,7 +1051,7 @@ def rank_fine3(store, batch, rsum, csum):
     K = int((sizes * (sizes - 1)).sum())
     tick(None)
     cnt = cp.zeros((Gb, MM_STRIDE), dtype=cp.uint32)
-    launch_slices(store, "screen5_count", Gb, gargs + (cnt,), S4_SMEM, 1, 8 * STR)
+    launch_slices(store, "screen5_count", Gb, gargs + (cnt,), s5_smem(), 1, 8 * STR)
     cnts = cnt.get().astype(np.int64)
     del cnt
     bad = np.flatnonzero(cnts.sum(axis=1) != K)
@@ -1141,7 +1151,7 @@ def rank_brank(store, batch, rsum, csum):
     tick(None)
     cnt = cp.zeros((Gb, MM_STRIDE), dtype=cp.uint32)
     gargs_all = (np.int32(Gb), np.int64(batch.n), batch.c1, batch.c2, batch.sgn, params, cellw)
-    launch_slices(store, "screen5_count", Gb, gargs_all + (cnt,), S4_SMEM, 1, 8 * STR)
+    launch_slices(store, "screen5_count", Gb, gargs_all + (cnt,), s5_smem(), 1, 8 * STR)
     cnts = cnt.get().astype(np.int64)
     del cnt
     if np.any(cnts.sum(axis=1) != K):

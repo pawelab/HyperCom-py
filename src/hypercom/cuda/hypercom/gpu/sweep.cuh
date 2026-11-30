@@ -544,7 +544,9 @@ extern "C" __global__ void __launch_bounds__(STR) screen_bounds_l(CHUNK_ARGS, in
 // chunk's words directly.
 #define S4_LANES 4
 #define S4_THREADS (S4_LANES * STR)
+#ifndef S4_SMB
 #define S4_SMB 24576
+#endif
 
 __device__ __forceinline__ i64 lam_at(const Chunk &ch, i64 S0, i64 i, i64 j){
   const i64 I = i >> 3, J = j >> 3;
@@ -591,10 +593,12 @@ extern "C" __global__ void __launch_bounds__(S4_THREADS) screen4_count_l(CHUNK_A
   }
 }
 
-// screen4_count_l with 1024 threads (8 regions at once) and 16-bit counters in pairs (the first S5_SMB buckets in 96 KB): a counter
+// screen4_count_l with 1024 threads (8 regions at once) and 16-bit counters in pairs (the first S5_SMB buckets, 96 KB by default): a counter
 // that passes 65535 changes the grid's total, which the caller checks (and counts that batch again in 64 bits)
 #define S5_LANES 8
+#ifndef S5_SMB
 #define S5_SMB 49152
+#endif
 // Add one to bucket d's 16-bit counter (pairs in 32-bit words); an add that wraps it (it held 65535) took a carry into the next
 // counter (low half) or lost it (high half): the carry is taken back and the 65536 added to the bucket's global count
 __device__ __forceinline__ void hist16_add(unsigned *hist, unsigned *cg, unsigned d){

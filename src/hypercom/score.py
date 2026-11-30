@@ -371,7 +371,7 @@ def choose_backend(backend):
     except ImportError:
         available = False
     if backend == "gpu" and not available:
-        raise RuntimeError("backend=\"gpu\" needs CuPy and a CUDA GPU (pip install hypercom[gpu])")
+        raise RuntimeError("backend=\"gpu\" needs CuPy and a CUDA GPU of compute capability 8.0 or newer (pip install hypercom[gpu])")
 
     if backend == "gpu":
         return "gpu"

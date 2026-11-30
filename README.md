@@ -50,10 +50,10 @@ sc.pl.umap(adata, color="thbs1_sdc4_hypercom")       # needs a UMAP in adata
 | `memory_gb` | 90% of RAM | above it, big samples are scored in memory mode (5.5-11 B per cell pair, ~1e-11 from exact) |
 | `resume` | `True` | a stopped run continues from `outdir/6.priority/cache` when run again |
 | `prioritize` | `True` | `False` stops after the influence matrix, for `res.score(...)` on chosen pairs |
-| `backend` | `"auto"` | `"gpu"` (NVIDIA, `pip install hypercom[gpu]`): scoring, screening and memory mode on the GPU, same results |
+| `backend` | `"auto"` | `"auto"`: the GPU when CuPy works and the pairs of cells within samples number 2^20 or more (one sample of 1,024 cells), else the CPU; `"gpu"` / `"cpu"` force one (NVIDIA, `pip install hypercom[gpu]`). Same results either way |
 
 Time and memory grow with the square of the cells per sample: 1,000 cells take seconds; 20,000 cells in samples of 10k/6.7k/3.3k
-about 1 min on 16 threads, as R, or 15 s on a GPU (exact scoring needs ~18 bytes per pair of cells in the same sample; R 16).
+about 1 min on 16 threads, as R, or 4-5 s on a GPU (RTX 5070 Ti; p-values ~23 s) (exact scoring needs ~18 bytes per pair of cells in the same sample; R 16).
 
 ## Steps
 

@@ -75,9 +75,10 @@ class Lambda:
     """Λ's tiles for the cells of a GridLayout: bytes, each block's base (int64) and byte offset, the cells' row sums D (layout
     order) and their logs, the key precision p and the within-sample entries"""
 
-    def __init__(self, nbytes, base, toff, D, p, entries, gpu_words=None, size=None):
+    def __init__(self, nbytes, base, toff, D, p, entries, gpu_words=None, size=None, shell=False):
         self._bytes = nbytes
         self.gpu_words = gpu_words
+        self.shell = shell
         self.size = len(nbytes) if nbytes is not None else size
         self.base = base
         self.toff = toff
@@ -131,6 +132,16 @@ def lambda_blocks(inf_mat, layout, threads=1, p=KEY_BITS):
     D = inf_mat.rs[layout.node_idx].astype(np.float64)
 
     return Lambda(buf, base, toff, D, p, kernel.cell_pairs(layout.sizes))
+
+
+def lambda_shell(inf_mat, layout, p=KEY_BITS):
+    """The Lambda of a layout whose tiles the GPU makes in chunks when it sweeps them (kernel_sweep): the cells' row sums and their
+    logs, no tiles here"""
+    kernel.check_cell_pairs(layout.sizes)
+    D = np.asarray(inf_mat.rs, dtype=np.float64)[layout.node_idx]
+
+    return Lambda(None, np.zeros(len(layout.sizes), dtype=np.int64), np.zeros(len(layout.sizes), dtype=np.int64), D, p,
+                  kernel.cell_pairs(layout.sizes), size=0, shell=True)
 
 
 LAMBDA_MARGIN = 1 << 20

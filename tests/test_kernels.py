@@ -351,6 +351,37 @@ def test_gpu_build_falls_back(fixture_steps, memory_gb, monkeypatch):
     assert np.array_equal(want[0], got[0], equal_nan=True) and np.array_equal(want[1], got[1], equal_nan=True)
 
 
+@needs_gpu
+@pytest.mark.parametrize("pass_method", ["fine4", "brank", "fine3", "fine", "pool"])
+@pytest.mark.parametrize("host, chunk, pool", [("0", 0, 0), ("1", 0, 0), ("1", 1 << 16, 1 << 14)])
+def test_gpu_sweep_vs_cpu(fixture_steps, memory_gb, monkeypatch, pass_method, host, chunk, pool):
+    """The sweep kernels (kernel_sweep: chunks on the GPU or in host memory, small chunks, a small pool so grids take several
+    ranking passes) give the CPU's scores and screening bounds bit for bit, exact and memory mode"""
+    from hypercom import kernel_sweep
+    from hypercom import screen
+    inf_mat, meta = fixture_steps["inf_mat"], fixture_steps["metadata"]
+    ligs, recs = ["Thbs1", "Tgfb1", "Tgfb1"], ["Sdc4", "Tgfbr1", "Tgfbr2"]
+    for mem in (None, memory_gb):
+        monkeypatch.delenv("HYPERCOM_GPU_SWEEP", raising=False)
+        lay_cpu = score.make_layout(inf_mat, meta, 2, kernel.choose_kernel(inf_mat, meta, mem), "cpu")
+        want = score.score_grids(inf_mat, lay_cpu, ligs + [None], recs + [None], 2, "cpu")
+        want_b = screen.screen_grids(inf_mat, lay_cpu, ligs, recs, 2, "cpu")
+        monkeypatch.setenv("HYPERCOM_GPU_SWEEP", "1")
+        monkeypatch.setenv("HYPERCOM_GPU_SWEEP_HOST", host)
+        monkeypatch.setenv("HYPERCOM_GPU_PASS", pass_method)
+        for name, v in (("HYPERCOM_GPU_CHUNK", chunk), ("HYPERCOM_GPU_POOL", pool)):
+            if v:
+                monkeypatch.setenv(name, str(v))
+            else:
+                monkeypatch.delenv(name, raising=False)
+        lay = score.make_layout(inf_mat, meta, 2, kernel.choose_kernel(inf_mat, meta, mem), "gpu")
+        got = score.score_grids(inf_mat, lay, ligs + [None], recs + [None], 2, "gpu")
+        got_b = screen.screen_grids(inf_mat, lay, ligs, recs, 2, "gpu")
+        assert lay.sweep is not None and lay.sweep.resident == (host == "0")
+        assert np.array_equal(want[0], got[0], equal_nan=True) and np.array_equal(want[1], got[1], equal_nan=True)
+        assert all(np.array_equal(want_b[k], got_b[k], equal_nan=True) for k in want_b)
+
+
 def test_memory_passes(fixture_steps, memory_gb):
     """Memory mode always ranks in 3 passes, as R, and needs R's memory estimate"""
     kern = kernel.choose_kernel(fixture_steps["inf_mat"], fixture_steps["metadata"], memory_gb)

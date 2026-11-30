@@ -36,6 +36,9 @@ class GridLayout:
         self.work = None
         self.order = None
         self.gpu = None
+        self.inf_mat = None
+        self.sweep = None
+        self.use_sweep = False
 
     @property
     def blocks(self):
@@ -113,18 +116,26 @@ def make_layout(inf_mat, metadata, threads=1, kern=None, backend="cpu"):
         A GridLayout
     """
     layout = grid_cells(inf_mat, metadata)
+    layout.inf_mat = inf_mat
+    sweep = gpu_for(backend, layout) and gpu_sweeps(inf_mat, layout, "lambda" if kern is not None and kern.type == "memory" else "blocks")
     if kern is not None and kern.type == "memory":
         from hypercom import f2
         if kern.lam is None:
-            if gpu_for(backend, layout) and gpu_builds(inf_mat, layout, "lambda"):
+            if sweep:
+                kern.lam = f2.lambda_shell(inf_mat, layout)
+            elif gpu_for(backend, layout) and gpu_builds(inf_mat, layout, "lambda"):
                 kern.lam = f2.lambda_blocks_gpu(inf_mat, layout)
             else:
                 kern.lam = f2.lambda_blocks(inf_mat, layout, threads)
         layout.lam = kern.lam
         layout.passes = kern.passes
+        layout.use_sweep = kern.lam.shell
         return layout
 
     from hypercom import influence
+    if sweep:
+        layout.use_sweep = True
+        return layout
     if isinstance(inf_mat, influence.Influence) and gpu_for(backend, layout) and gpu_builds(inf_mat, layout, "blocks"):
         from hypercom import kernel_gpu
         layout.gpu_blocks = kernel_gpu.blocks_gpu(inf_mat, layout)
@@ -322,6 +333,29 @@ def gpu_builds(inf_mat, layout, what):
             return False
         need = layout.total * 8 + factors
     return need + (256 << 20) <= kernel_gpu.gpu_budget()
+
+
+def gpu_sweeps(inf_mat, layout, what):
+    """Whether the GPU scores the layout's grids by sweeps of chunks (kernel_sweep) instead of holding F's blocks or Λ's tiles whole:
+    a factored influence matrix whose layout the whole-grid kernels cannot hold (a sample above 65535 cells, 2^32 entries or more, or
+    too little GPU memory), or HYPERCOM_GPU_SWEEP=1"""
+    from hypercom import influence
+    from hypercom import kernel_gpu
+    from hypercom import kernel_sweep
+    if not isinstance(inf_mat, influence.Influence):
+        return False
+    if kernel_sweep.wanted():
+        return True
+    budget = kernel_gpu.gpu_budget()
+    if budget < kernel_sweep.MIN_ROOM:
+        return False
+    if int(layout.sizes.max(initial=0)) > 65535 or layout.total >= 2 ** 32:
+        return True
+    if what == "lambda":
+        need = layout.total * (3 + kernel_gpu.BUCKET_BYTES)
+    else:
+        need = layout.total * (8 + kernel_gpu.BUCKET_BYTES)
+    return need + (256 << 20) > budget
 
 
 def choose_backend(backend):

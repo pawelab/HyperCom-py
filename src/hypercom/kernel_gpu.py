@@ -567,6 +567,19 @@ def fits(layout, per_entry):
     return need <= gpu_budget(), need
 
 
+def sweeps(layout, per_entry):
+    """Whether a layout's grids go to the sweep kernels (kernel_sweep): made for them, or a factored influence matrix whose grids do
+    not fit the GPU whole (per_entry bytes beside the blocks or tiles)"""
+    if layout.use_sweep:
+        return True
+    from hypercom import influence
+    from hypercom import kernel_sweep
+    if isinstance(layout.inf_mat, influence.Influence) and not fits(layout, per_entry)[0] and gpu_budget() >= kernel_sweep.MIN_ROOM:
+        layout.use_sweep = True
+        return True
+    return False
+
+
 def score_grids_gpu(layout, A, B, lig, rec, threads, key_parts=None, order=None):
     """Score many grids on the GPU
 
@@ -587,6 +600,9 @@ def score_grids_gpu(layout, A, B, lig, rec, threads, key_parts=None, order=None)
     Returns:
         A tuple of two float64 cell x grid arrays, sender and receiver, in layout order
     """
+    if sweeps(layout, BUCKET_BYTES):
+        from hypercom import kernel_sweep
+        return kernel_sweep.score_grids(layout, A, B, lig, rec, threads, order)
     ok, need = fits(layout, SEARCH_BYTES)
     permute = fits(layout, PERMUTE_BYTES)[0]
     if not ok:
@@ -652,6 +668,12 @@ def screen_grids_gpu(layout, A, B, lig, rec, threads, key_parts=None, order=None
     the end.
     """
     names = ["sender_lo", "sender_hi", "receiver_lo", "receiver_hi"]
+    if sweeps(layout, SCREEN_BYTES):
+        if layout.lam is not None:
+            from hypercom import f2
+            f2.check_tiles(A, B, layout.lam.entries)
+        from hypercom import kernel_sweep
+        return kernel_sweep.screen_grids(layout, A, B, lig, rec, threads, order)
     ok, need = fits(layout, SCREEN_BYTES)
     if not ok:
         print(f"  grids of {layout.total} entries need ~{need / 2**30:.1f} GiB on the GPU, more than available: screening on the CPU")

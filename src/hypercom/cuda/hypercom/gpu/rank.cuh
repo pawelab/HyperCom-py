@@ -27,13 +27,32 @@ struct MaxU {
 #define COUNTED 1
 #endif
 
+// A rank added to its entry's row and column: from its position in the layout's blocks (PAIR false: bpos as uint32), or from its
+// cell pair (PAIR true: bpos as uint64, row << 32 | column, the sweep kernels' ranking passes), plus rbase
+template <bool PAIR>
+__device__ __forceinline__ void add_rank(const void *bpos, unsigned at, u64 rank, const i64 *sizes, const i64 *starts, const i64 *offsets,
+                                         int nblocks, u64 *row_sum, u64 *col_sum, u64 rbase){
+  if(PAIR){
+    const u64 p = ((const u64 *) bpos)[at];
+    atomicAdd(row_sum + (p >> 32), rank + rbase);
+    atomicAdd(col_sum + (p & 0xFFFFFFFFULL), rank + rbase);
+    return;
+  }
+  const u64 pos = ((const unsigned *) bpos)[at];
+  int blk = 0;
+  while(blk + 1 < nblocks && (u64) offsets[blk + 1] <= pos) ++blk;
+  const unsigned q = (unsigned) (pos - (u64) offsets[blk]), sz = (unsigned) sizes[blk], jj = q / sz, ii = q - jj * sz;
+  atomicAdd(row_sum + starts[blk] + ii, rank);
+  atomicAdd(col_sum + starts[blk] + jj, rank);
+}
+
 // One bucket in one CTA: its keys relative to the bucket's least, shifted above their index in the bucket, radix-sorted over the key
 // bits only (CUB, stable); each sorted entry's run start (a max-scan of head positions) is its min rank - 1 within the bucket, plus
 // the entries of the buckets below (start). Buckets wider than 64 - IDX_BITS bits go to the fallback list (wide).
-template <int TH, int IPT>
+template <int TH, int IPT, bool PAIR = false>
 __device__ __forceinline__ void rank_bucket(const unsigned *list, const unsigned *nl, int which, const unsigned *start, const u64 *bkeys,
-                                            const unsigned *bpos, const i64 *sizes, const i64 *starts, const i64 *offsets, int nblocks,
-                                            u64 *row_sum, u64 *col_sum, unsigned *wide, unsigned *nwide, char *smem){
+                                            const void *bpos, const i64 *sizes, const i64 *starts, const i64 *offsets, int nblocks,
+                                            u64 *row_sum, u64 *col_sum, unsigned *wide, unsigned *nwide, char *smem, u64 rbase = 0){
   typedef cub::BlockRadixSort<u64, TH, IPT> Sort;
   typedef cub::BlockReduce<u64, TH> Red;
   typedef cub::BlockDiscontinuity<u64, TH> Disc;
@@ -93,12 +112,7 @@ __device__ __forceinline__ void rank_bucket(const unsigned *list, const unsigned
     const int p = threadIdx.x * IPT + i;
     if(p >= m) continue;
     const unsigned j = (unsigned) (it[i] & ((1ULL << IDX_BITS) - 1ULL));
-    const u64 rank = (u64) b0 + (u64) hp[i], pos = bpos[b0 + j];
-    int blk = 0;
-    while(blk + 1 < nblocks && (u64) offsets[blk + 1] <= pos) ++blk;
-    const unsigned q = (unsigned) (pos - (u64) offsets[blk]), sz = (unsigned) sizes[blk], jj = q / sz, ii = q - jj * sz;
-    atomicAdd(row_sum + starts[blk] + ii, rank);
-    atomicAdd(col_sum + starts[blk] + jj, rank);
+    add_rank<PAIR>(bpos, b0 + j, (u64) b0 + (u64) hp[i], sizes, starts, offsets, nblocks, row_sum, col_sum, rbase);
   }
 }
 
@@ -123,10 +137,10 @@ struct CountSm {
   unsigned big;
 };
 
-template <int TH, int IPT>
-__device__ __forceinline__ bool rank_counted(unsigned d, const unsigned *start, const u64 *bkeys, const unsigned *bpos, const i64 *sizes,
+template <int TH, int IPT, bool PAIR = false>
+__device__ __forceinline__ bool rank_counted(unsigned d, const unsigned *start, const u64 *bkeys, const void *bpos, const i64 *sizes,
                                              const i64 *starts, const i64 *offsets, int nblocks, u64 *row_sum, u64 *col_sum,
-                                             unsigned *wide, unsigned *nwide, char *smem){
+                                             unsigned *wide, unsigned *nwide, char *smem, u64 rbase = 0){
   typedef cub::BlockReduce<u64, TH> Red;
   typedef cub::BlockScan<unsigned, TH> Scan;
   typedef cub::BlockReduce<unsigned, TH> RedU;
@@ -200,12 +214,7 @@ __device__ __forceinline__ bool rank_counted(unsigned d, const unsigned *start, 
     const unsigned dg = (unsigned) (it[i] >> sh), sb = sm.hist[dg], se = dg + 1 < NSUB ? sm.hist[dg + 1] : (unsigned) m;
     unsigned less = 0;
     for(unsigned q = sb; q < se; ++q) less += sm.arr[q] < it[i];
-    const u64 rank = (u64) b0 + (u64) sb + (u64) less, pos = bpos[b0 + j];
-    int blk = 0;
-    while(blk + 1 < nblocks && (u64) offsets[blk + 1] <= pos) ++blk;
-    const unsigned qq = (unsigned) (pos - (u64) offsets[blk]), sz = (unsigned) sizes[blk], jj = qq / sz, ii = qq - jj * sz;
-    atomicAdd(row_sum + starts[blk] + ii, rank);
-    atomicAdd(col_sum + starts[blk] + jj, rank);
+    add_rank<PAIR>(bpos, b0 + j, (u64) b0 + (u64) sb + (u64) less, sizes, starts, offsets, nblocks, row_sum, col_sum, rbase);
   }
   return true;
 }
@@ -230,6 +239,29 @@ extern "C" __global__ void __launch_bounds__(512) rank_buckets1(RANK_ARGS){
   if(COUNTED && rank_counted<512, 16>(d, start, bkeys, bpos, sizes, starts, offsets, nblocks, row_sum, col_sum, wide, nwide, smem)) return;
   __syncthreads();
   rank_bucket<512, 16>(list, nl, 1, start, bkeys, bpos, sizes, starts, offsets, nblocks, row_sum, col_sum, wide, nwide, smem);
+}
+
+// The sweep kernels' ranking passes: the same per-bucket ranking with each entry's cell pair (bpos: uint64) and the keys below the
+// pass (rbase) added to the rank
+#define PAIR_ARGS const unsigned *list, const unsigned *nl, const unsigned *start, const u64 *bkeys, const u64 *bpos, u64 *row_sum, \
+                  u64 *col_sum, unsigned *wide, unsigned *nwide, u64 rbase
+
+extern "C" __global__ void __launch_bounds__(256) rank_pairs0(PAIR_ARGS){
+  extern __shared__ __align__(16) char smem[];
+  if(blockIdx.x >= nl[0]) return;
+  const unsigned d = list[blockIdx.x];
+  if(COUNTED && rank_counted<256, 16, true>(d, start, bkeys, bpos, 0, 0, 0, 0, row_sum, col_sum, wide, nwide, smem, rbase)) return;
+  __syncthreads();
+  rank_bucket<256, 16, true>(list, nl, 0, start, bkeys, bpos, 0, 0, 0, 0, row_sum, col_sum, wide, nwide, smem, rbase);
+}
+
+extern "C" __global__ void __launch_bounds__(512) rank_pairs1(PAIR_ARGS){
+  extern __shared__ __align__(16) char smem[];
+  if(blockIdx.x >= nl[1]) return;
+  const unsigned d = list[blockIdx.x];
+  if(COUNTED && rank_counted<512, 16, true>(d, start, bkeys, bpos, 0, 0, 0, 0, row_sum, col_sum, wide, nwide, smem, rbase)) return;
+  __syncthreads();
+  rank_bucket<512, 16, true>(list, nl, 1, start, bkeys, bpos, 0, 0, 0, 0, row_sum, col_sum, wide, nwide, smem, rbase);
 }
 
 extern "C" __global__ void smem_bytes(unsigned *out){

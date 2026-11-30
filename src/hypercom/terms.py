@@ -318,6 +318,9 @@ def pair_terms(lrs, run, cached=None, bounds=False, label="real", verbose=False)
     lig_todo = [ligands[i] for i in todo]
     n_grids = len(pair_grids(lig_todo, receptors[todo]))
     size = batch_size(run.threads, len(run.cells), run.sizes, n_grids, 32 if bounds else 16)
+    if n_grids > 0 and run.grid_layout().use_sweep:
+        from hypercom import kernel_sweep
+        size = max(size, kernel_sweep.BATCH)
     progress = Progress(len(lrs), int(done.sum()), n_grids, pairs_done, verbose)
     try:
         run_batches(run, lrs, ligands, receptors, subunits, todo, size, bounds, out, keys, done, other, what, cached, progress)

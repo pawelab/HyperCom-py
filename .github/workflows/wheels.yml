@@ -38,10 +38,14 @@ jobs:
           # Windows: clang-cl through Visual Studio's ClangCL toolset (MSVC's code for the grid kernel is ~7% slower)
           CIBW_ENVIRONMENT_WINDOWS: CMAKE_GENERATOR="Visual Studio 17 2022" CMAKE_GENERATOR_TOOLSET="ClangCL"
           MACOSX_DEPLOYMENT_TARGET: "11.0"
+          CIBW_BUILD_VERBOSITY: "1"
           CIBW_TEST_REQUIRES: "pytest"
-          CIBW_TEST_COMMAND: "pytest -q -p no:cacheprovider {project}/tests"
+          CIBW_TEST_COMMAND: >-
+            python -c "import hypercom._core as c; print('hypercom._core built by', c.COMPILER)" &&
+            pytest -q -p no:cacheprovider {project}/tests
           # aarch64 under QEMU: the tests are slow there, a smoke test is enough
           CIBW_TEST_COMMAND_LINUX: >-
+            python -c "import hypercom._core as c; print('hypercom._core built by', c.COMPILER)";
             if [ "$(uname -m)" = "aarch64" ]; then pytest -q -p no:cacheprovider {project}/tests/test_kernels.py;
             else pytest -q -p no:cacheprovider {project}/tests; fi
       - uses: actions/upload-artifact@v4

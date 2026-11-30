@@ -279,4 +279,15 @@ NB_MODULE(_core, m){
   m.def("kernel_constants", &kernel_constants_py, "The kernel constants of memory estimates and batch sizes");
   m.def("physical_memory", &hc::physical_memory_bytes, "Bytes of physical memory, -1 when the system does not tell");
   m.attr("COARSE_CELLS") = coarse_cells();
+#if defined(__clang__) && defined(_MSC_VER)
+  m.attr("COMPILER") = "clang-cl " __clang_version__;
+#elif defined(__clang__)
+  m.attr("COMPILER") = "clang " __clang_version__;
+#elif defined(__GNUC__)
+  m.attr("COMPILER") = "gcc " __VERSION__;
+#elif defined(_MSC_VER)
+  m.attr("COMPILER") = "msvc " + std::to_string(_MSC_FULL_VER);
+#else
+  m.attr("COMPILER") = "unknown";
+#endif
 }

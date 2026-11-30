@@ -265,7 +265,7 @@ class RunInputs:
 
     def grid_layout(self):
         if self.layout is None:
-            self.layout = score.make_layout(self.inf_mat, self.metadata, self.threads, self.kern)
+            self.layout = score.make_layout(self.inf_mat, self.metadata, self.threads, self.kern, self.backend)
         return self.layout
 
 
@@ -330,19 +330,14 @@ def pair_terms(lrs, run, cached=None, bounds=False, label="real", verbose=False)
 
 
 def run_batches(run, lrs, ligands, receptors, subunits, todo, size, bounds, out, keys, done, other, what, cached, progress):
-    """The batches of pair_terms: each batch's grids scored (or screened, ids kept from batch to batch), then its pairs' terms"""
-    for batch in batch_pairs([ligands[i] for i in todo], receptors[todo], size):
-        rows = todo[batch]
-        grids = pair_grids([ligands[i] for i in rows], receptors[rows])
-        col = {g: k for k, g in enumerate(grids)}
-        layout = run.grid_layout()
-        if bounds:
-            from hypercom import screen
-            sb = screen.screen_grids(run.inf_mat, layout, [g[0] for g in grids], [g[1] for g in grids], run.threads, run.backend,
-                                     keep_ids=True)
-        else:
-            sender, receiver = score.score_grids(run.inf_mat, layout, [g[0] for g in grids], [g[1] for g in grids], run.threads,
-                                                 run.backend)
+    """The batches of pair_terms: each batch's grids scored (or screened, ids kept from batch to batch), then its pairs' terms
+
+    On the GPU the work overlaps: while the GPU scores or screens a batch, a worker thread makes the batch before's terms and the next
+    batch's influence columns (A, B: the core, without the GIL; CuPy too releases the GIL while it waits for the GPU). Each batch's
+    terms come from its own grids only, so the results are the same either way."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def finish(rows, col, sb, sender, receiver):
         for i in rows:
             cols = [col[(ligands[i], r)] for r in subunits[i]]
             pc = pair_cells([ligands[i]] + subunits[i], run.frac, run.expressed, run.groups, run.gini_max)
@@ -354,8 +349,47 @@ def run_batches(run, lrs, ligands, receptors, subunits, todo, size, bounds, out,
         done[rows] = True
         if cached is not None and cached.on:
             cached.write_rows(what, out, keys, done, other)
-        progress.add(len(rows), len(grids))
 
+    layout = run.grid_layout()
+    overlap = score.gpu_for(run.backend, layout)
+    batches = list(batch_pairs([ligands[i] for i in todo], receptors[todo], size))
+
+    def grids_of(batch):
+        rows = todo[batch]
+        return rows, pair_grids([ligands[i] for i in rows], receptors[rows])
+
+    def inputs_of(batch):
+        grids = grids_of(batch)[1]
+        return score.grid_inputs(run.inf_mat, layout, [g[0] for g in grids], [g[1] for g in grids])
+
+    pending = None
+    with ThreadPoolExecutor(1) as pool:
+        nxt = pool.submit(inputs_of, batches[0]) if overlap and batches else None
+        for bi, batch in enumerate(batches):
+            rows, grids = grids_of(batch)
+            col = {g: k for k, g in enumerate(grids)}
+            inputs = None
+            if nxt is not None:
+                inputs = nxt.result()
+                nxt = pool.submit(inputs_of, batches[bi + 1]) if bi + 1 < len(batches) else None
+            sb = sender = receiver = None
+            if bounds:
+                from hypercom import screen
+                sb = screen.screen_grids(run.inf_mat, layout, [g[0] for g in grids], [g[1] for g in grids], run.threads, run.backend,
+                                         keep_ids=True, inputs=inputs)
+            else:
+                sender, receiver = score.score_grids(run.inf_mat, layout, [g[0] for g in grids], [g[1] for g in grids], run.threads,
+                                                     run.backend, inputs=inputs)
+            if pending is not None:
+                pending.result()
+                pending = None
+            if overlap:
+                pending = pool.submit(finish, rows, col, sb, sender, receiver)
+            else:
+                finish(rows, col, sb, sender, receiver)
+            progress.add(len(rows), len(grids))
+        if pending is not None:
+            pending.result()
 
 def calculate_priority(lrs, run, cached=None, verbose=False):
     """The priority terms of each ligand-receptor pair from the exact cell scores of its grids (a pair x 5 array)"""

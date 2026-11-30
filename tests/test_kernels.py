@@ -191,8 +191,8 @@ def test_gpu_exact_and_screen_vs_cpu():
     lig = np.array([0, 1, -1])
     rec = np.array([1, 0, -1])
     cpu = kernel_cpu.score_grids_cpu(layout, A, B, lig, rec, 3)
-    for permute in [True, False]:
-        (rs, rc, cs, cc), K = kernel_gpu.rank_sums_gpu(layout, A, B, lig, rec, permute)
+    for method, permute in [("bucket", True), ("sort", True), ("sort", False)]:
+        (rs, rc, cs, cc), K = kernel_gpu.rank_sums_gpu(layout, A, B, lig, rec, permute, method=method)
         denom = (K - 1).astype(np.float64)[:, None]
         assert np.array_equal(kernel_cpu.rank_mean(rs, rc, denom).T, cpu[0], equal_nan=True)
         assert np.array_equal(kernel_cpu.rank_mean(cs, cc, denom).T, cpu[1], equal_nan=True)
@@ -213,6 +213,142 @@ def test_gpu_memory_mode_vs_cpu(fixture_steps, memory_gb):
     sb_cpu = f2.screen_lambda(layout, A, B, lig[:2], rec[:2], 2)
     sb_gpu = f2.screen_lambda(layout, A, B, lig[:2], rec[:2], 2, "gpu")
     assert all(np.array_equal(sb_cpu[k], sb_gpu[k], equal_nan=True) for k in sb_cpu)
+
+
+@needs_gpu
+def test_gpu_bucket_fallbacks():
+    """Bucket ranking's other paths give the CPU's scores: a tie group of more than CAP1 entries in one bucket (cupy sort), crowded
+    sub-buckets (CUB sort) and catch-all buckets wider than 64 - IDX_BITS key bits (1e-300 .. 1e300)"""
+    rng = np.random.default_rng(5)
+    sizes = np.array([150, 120])
+    n = int(sizes.sum())
+    layout = score.GridLayout(np.arange(n).astype(str), np.arange(n), np.repeat(np.arange(2), sizes), sizes)
+    layout.blocks = np.full(layout.total, 2.0)
+    pick = rng.random(layout.total)
+    layout.blocks[pick < 0.3] = rng.choice([1.0, 1.0 + 2 ** -52, 1.0 + 2 ** -51, 4.0], size=int((pick < 0.3).sum()))
+    layout.blocks[pick > 0.995] = rng.choice([1e-300, 1e300, 1e-200, 1e200], size=int((pick > 0.995).sum()))
+    layout.order = np.arange(n)
+    A = np.ones((n, 1))
+    B = np.ones((1, n))
+    lig, rec = np.array([0, -1]), np.array([0, -1])
+    before = kernel_gpu.STATS["big_buckets"]
+    cpu = kernel_cpu.score_grids_cpu(layout, A, B, lig, rec, 3)
+    (rs, rc, cs, cc), K = kernel_gpu.rank_sums_gpu(layout, A, B, lig, rec, method="bucket")
+    denom = (K - 1).astype(np.float64)[:, None]
+    assert np.array_equal(kernel_cpu.rank_mean(rs, rc, denom).T, cpu[0], equal_nan=True)
+    assert np.array_equal(kernel_cpu.rank_mean(cs, cc, denom).T, cpu[1], equal_nan=True)
+    assert kernel_gpu.STATS["big_buckets"] > before
+
+
+@needs_gpu
+def test_gpu_count_overflow_recount():
+    """A bucket of more than 65535 entries per CTA overflows the shared-memory counts: the grid is counted again (same bounds and
+    scores as the CPU)"""
+    import cupy as cp
+    s = int(np.ceil(np.sqrt(kernel_gpu.count_grid() * 4 * 65536 * 1.3)))
+    sizes = np.array([s])
+    layout = score.GridLayout(np.arange(s).astype(str), np.arange(s), np.zeros(s, dtype=np.int64), sizes)
+    layout.blocks = np.full(layout.total, 0.5)
+    layout.blocks[::7] = 0.25
+    layout.order = np.arange(s)
+    A = np.ones((s, 1))
+    B = np.ones((1, s))
+    lig, rec = np.array([0]), np.array([0])
+    before = kernel_gpu.STATS["recount"]
+    sb_cpu = screen_cpu.screen_blocks(layout, A, B, lig, rec, threads=8)
+    sb_gpu = kernel_gpu.screen_grids_gpu(layout, A, B, lig, rec, 8)
+    assert all(np.array_equal(sb_cpu[k], sb_gpu[k], equal_nan=True) for k in sb_cpu)
+    cpu = kernel_cpu.score_grids_cpu(layout, A, B, lig, rec, 8)
+    gpu = kernel_gpu.score_grids_gpu(layout, A, B, lig, rec, 8)
+    assert np.array_equal(cpu[0], gpu[0], equal_nan=True) and np.array_equal(cpu[1], gpu[1], equal_nan=True)
+    assert kernel_gpu.STATS["recount"] >= before + 2
+    del layout
+    cp.get_default_memory_pool().free_all_blocks()
+
+
+@needs_gpu
+def test_gpu_integer_division():
+    """The GPU keys' integer division is __ddiv_rn bit for bit: random normal doubles over the whole exponent range (fast path and its
+    range fallback) and zeros, subnormals, Inf, NaN, negative values (FP64 fallback)"""
+    import cupy as cp
+    src = kernel_gpu.SOURCE + r"""
+extern "C" __global__ void quot_check(const double *a, const double *b, const double *f, i64 n, unsigned long long *bad){
+  const i64 t = (i64) blockIdx.x * blockDim.x + threadIdx.x;
+  if(t >= n) return;
+  const u64 want = (u64) __double_as_longlong(__ddiv_rn(__dmul_rn(a[t], b[t]), f[t]));
+  if(quot_bits(a[t], b[t], f[t]) != want) atomicAdd(bad, 1ULL);
+}
+"""
+    mod = cp.RawModule(code=src, options=kernel_gpu.nvrtc_options("-DINTDIV=1"))
+    rng = np.random.default_rng(3)
+    n = 1 << 22
+    bits = rng.integers(0, 2 ** 63, size=(3, n), dtype=np.uint64) | (rng.integers(0, 2, size=(3, n), dtype=np.uint64) << np.uint64(63))
+    vals = bits.view(np.float64).copy()
+    special = np.array([0.0, -0.0, 5e-324, 2.2250738585072014e-308, 1.7976931348623157e308, np.inf, -np.inf, np.nan, 1.0, -1.0,
+                        1.0000000000000002, 0.9999999999999999, 1e-160, 1e160])
+    for r in range(3):
+        idx = rng.integers(0, n, size=n // 16)
+        vals[r, idx] = rng.choice(special, size=len(idx))
+    near = rng.lognormal(sigma=3.0, size=(3, n // 4))
+    vals[:, :n // 4] = near
+    a, b, f = (cp.asarray(v) for v in vals)
+    bad = cp.zeros(1, dtype=cp.uint64)
+    mod.get_function("quot_check")((n // 256,), (256,), (a, b, f, np.int64(n), bad))
+    assert int(bad.get()[0]) == 0
+
+
+@needs_gpu
+def test_gpu_upload():
+    """The chunked upload copies arrays exactly (sizes off the chunk, two dtypes)"""
+    rng = np.random.default_rng(2)
+    for size, dtype in [(kernel_gpu.UPLOAD_CHUNK // 8 * 3 + 17, np.float64), (12345, np.uint16), (1, np.float64)]:
+        x = (rng.random(size) * 60000).astype(dtype)
+        assert np.array_equal(kernel_gpu.upload(x).get(), x)
+
+
+@needs_gpu
+def test_gpu_lambda_vs_cpu(fixture_steps, memory_gb):
+    """Lambda made on the GPU gives the CPU memory mode's scores and bounds bit for bit, on the GPU and (tiles copied back) on the CPU"""
+    kern_cpu = kernel.choose_kernel(fixture_steps["inf_mat"], fixture_steps["metadata"], memory_gb)
+    kern_gpu = kernel.choose_kernel(fixture_steps["inf_mat"], fixture_steps["metadata"], memory_gb)
+    cpu_layout = score.make_layout(fixture_steps["inf_mat"], fixture_steps["metadata"], 2, kern_cpu)
+    gpu_layout = score.make_layout(fixture_steps["inf_mat"], fixture_steps["metadata"], 2, kern_gpu, "gpu")
+    assert gpu_layout.lam.gpu_words is not None and cpu_layout.lam.gpu_words is None
+    A, B, lig, rec = score.grid_inputs(fixture_steps["inf_mat"], cpu_layout, ["Thbs1", "Tgfb1", None], ["Sdc4", "Tgfbr1", None])
+    want = f2.score_grids_lambda(cpu_layout, A, B, lig, rec, 2)
+    for backend in ("gpu", "cpu"):
+        got = f2.score_grids_lambda(gpu_layout, A, B, lig, rec, 2, backend)
+        assert np.array_equal(want[0], got[0], equal_nan=True) and np.array_equal(want[1], got[1], equal_nan=True)
+    sb_cpu = f2.screen_lambda(cpu_layout, A, B, lig[:2], rec[:2], 2)
+    for backend in ("gpu", "cpu"):
+        sb = f2.screen_lambda(gpu_layout, A, B, lig[:2], rec[:2], 2, backend)
+        assert all(np.array_equal(sb_cpu[k], sb[k], equal_nan=True) for k in sb_cpu)
+
+
+@needs_gpu
+def test_gpu_blocks_vs_cpu(fixture_steps):
+    """F's within-sample blocks made on the GPU from the factors are the core's bit for bit (and the host copy made on demand too)"""
+    cpu = score.make_layout(fixture_steps["inf_mat"], fixture_steps["metadata"], 2)
+    gpu = score.make_layout(fixture_steps["inf_mat"], fixture_steps["metadata"], 2, None, "gpu")
+    assert gpu.gpu_blocks is not None and gpu._blocks is None
+    assert np.array_equal(gpu.gpu_blocks.get(), cpu.blocks)
+    assert np.array_equal(gpu.blocks, cpu.blocks)
+
+
+@needs_gpu
+def test_gpu_build_falls_back(fixture_steps, memory_gb, monkeypatch):
+    """Without room on the card, the blocks and memory mode's tiles are made on the host (as for the CPU) and the scores are the same"""
+    cpu = score.make_layout(fixture_steps["inf_mat"], fixture_steps["metadata"], 2)
+    monkeypatch.setattr(kernel_gpu, "gpu_budget", lambda: 1 << 20)
+    gpu = score.make_layout(fixture_steps["inf_mat"], fixture_steps["metadata"], 2, None, "gpu")
+    assert gpu.gpu_blocks is None and np.array_equal(gpu.blocks, cpu.blocks)
+    kern = kernel.choose_kernel(fixture_steps["inf_mat"], fixture_steps["metadata"], memory_gb)
+    mem = score.make_layout(fixture_steps["inf_mat"], fixture_steps["metadata"], 2, kern, "gpu")
+    assert mem.lam.gpu_words is None
+    A, B, lig, rec = score.grid_inputs(fixture_steps["inf_mat"], gpu, ["Thbs1", None], ["Sdc4", None])
+    want = kernel_cpu.score_grids_cpu(cpu, A, B, lig, rec, 2)
+    got = kernel_gpu.score_grids_gpu(gpu, A, B, lig, rec, 2)
+    assert np.array_equal(want[0], got[0], equal_nan=True) and np.array_equal(want[1], got[1], equal_nan=True)
 
 
 def test_memory_passes(fixture_steps, memory_gb):

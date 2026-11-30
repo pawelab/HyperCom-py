@@ -11,7 +11,7 @@ from hypercom import terms as terms_step
 MARGIN = 1e-12
 
 
-def screen_grids(inf_mat, layout, ligands, receptors, threads=1, backend="cpu", keep_ids=False):
+def screen_grids(inf_mat, layout, ligands, receptors, threads=1, backend="cpu", keep_ids=False, inputs=None):
     """Bound the sender and receiver scores of cell grids
 
     `screen_grids` returns lower and upper bounds of the sender and receiver scores of cells for ligand and receptor subunit pairs,
@@ -32,13 +32,13 @@ def screen_grids(inf_mat, layout, ligands, receptors, threads=1, backend="cpu", 
     if any(x is None for x in list(ligands) + list(receptors)):
         raise ValueError("screening needs a ligand and a receptor for every grid: the network score (no ligand or receptor) is scored, "
                          "not screened")
-    A, B, lig, rec = score.grid_inputs(inf_mat, layout, ligands, receptors)
+    A, B, lig, rec = inputs if inputs is not None else score.grid_inputs(inf_mat, layout, ligands, receptors)
     if layout.lam is not None:
         from hypercom import f2
         sb = f2.screen_lambda(layout, A, B, lig, rec, threads, backend, keep_ids)
-    elif backend == "gpu":
+    elif score.gpu_for(backend, layout):
         from hypercom import kernel_gpu
-        sb = kernel_gpu.screen_grids_gpu(layout, A, B, lig, rec, threads)
+        return kernel_gpu.screen_grids_gpu(layout, A, B, lig, rec, threads, order=layout.order)
     else:
         sb = screen_cpu.screen_blocks(layout, A, B, lig, rec, threads, keep_ids)
 

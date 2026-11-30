@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include "compat.h"
+#include "keys.h"
 
 namespace f2 {
 
@@ -154,10 +155,10 @@ const size_t SLACK = 8;
 const size_t TILE = 8;
 const size_t TILE_BYTES = 6 * TILE * TILE;
 
-// Byte offset in its block of entry (i, j) of a tile at or above the diagonal tiles (i / TILE <= j / TILE)
+// Byte offset in its block of entry (i, j) of a tile at or above the diagonal tiles (i / TILE <= j / TILE): keys.h, shared with the GPU
+static_assert(TILE == 8 && TILE_BYTES == 384, "keys.h tile_offset48 assumes 8 x 8 tiles of 6-byte entries");
 inline size_t tile_offset(size_t i, size_t j){
-  const size_t I = i / TILE, J = j / TILE;
-  return TILE_BYTES * (J * (J + 1) / 2 + I) + 6 * (TILE * (j % TILE) + i % TILE);
+  return (size_t) hc::tile_offset48(i, j);
 }
 
 // Entry (i, j) of the block whose tiles start at T: an entry below the diagonal tiles reads its mirror (j, i); diagonal tiles are

@@ -114,3 +114,19 @@ def test_vendored_core():
     assert present == set(files)
     for name, md5 in files.items():
         assert hashlib.md5((core / name).read_bytes()).hexdigest() == md5, name + " differs from CORE_REF: re-run hypercom-core's tools/vendor.py"
+
+
+def test_vendored_gpu():
+    """src/hypercom/cuda (the GPU kernels and keys.h, package data) matches its CORE_REF and keys.h is csrc/core's: the CPU and GPU
+    kernels share one copy of the key code"""
+    cuda = ROOT / "src" / "hypercom" / "cuda"
+    files = {}
+    for line in (cuda / "CORE_REF").read_text().splitlines():
+        key, value = line.split(" ", 1)
+        if key != "commit":
+            files[key] = value
+    present = {p.relative_to(cuda).as_posix() for p in list(cuda.glob("hypercom/*.h")) + list(cuda.glob("hypercom/gpu/*.cuh"))}
+    assert present == set(files)
+    for name, md5 in files.items():
+        assert hashlib.md5((cuda / name).read_bytes()).hexdigest() == md5, name + " differs from CORE_REF: re-run tools/vendor.py --gpu"
+    assert (cuda / "hypercom" / "keys.h").read_bytes() == (ROOT / "csrc" / "core" / "keys.h").read_bytes()

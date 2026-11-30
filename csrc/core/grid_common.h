@@ -18,6 +18,7 @@
 #include <vector>
 #include "compat.h"
 #include "f2.h"
+#include "keys.h"
 
 // A row's rank sum adds at most (cells of its sample) ranks below K (all within-sample entries): it fits uint64 while their product
 // stays below this, 2^63 less a margin
@@ -57,15 +58,7 @@ inline uint64_t sortable_key(double v){
   return (u >> 63) ? ~u : (u | ((uint64_t) 1 << 63));
 }
 
-// sortable_key on the bits u of a value, the sign flip as a mask: ~u if negative, else u | sign bit
-inline uint64_t flip_key(uint64_t u){
-  return u ^ ((uint64_t) ((int64_t) u >> 63) | ((uint64_t) 1 << 63));
-}
-
-// The value with bits u is 0 or NaN (one compare: see INF_SHIFTED)
-inline bool zero_or_nan(uint64_t u){
-  return (u << 1) - 1 >= INF_SHIFTED;
-}
+// flip_key (sortable_key on a value's bits) and zero_or_nan: keys.h, shared with the GPU kernels
 
 inline int bit_width(uint64_t x){
   return x ? 64 - hc::clz64(x) : 0;

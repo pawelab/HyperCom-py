@@ -1,0 +1,4 @@
+commit e6a30dd3ecf781a99a5ceefd272c69de29fa398a
+hypercom/keys.h bd70e13430c864c3f22e5e02e7b2262b
+hypercom/gpu/grid.cuh efdda81b0b8c7bd1b930319562ba4778
+hypercom/gpu/rank.cuh 7a4d51ea13c7ae3fb21e7914a8c3b70f

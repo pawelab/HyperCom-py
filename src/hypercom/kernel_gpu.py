@@ -22,6 +22,8 @@ each bucket's entries counted with atomics, then each entry's bound sums as scre
 The influence blocks or tiles are uploaded once per layout. Grids that do not fit on the GPU (MEMORY_FRACTION of the card) are scored
 on the CPU, with a message.
 """
+import os
+
 import numpy as np
 
 try:
@@ -34,267 +36,59 @@ from hypercom import kernel_cpu
 from hypercom import screen_cpu
 
 MEMORY_FRACTION = 0.8
-TR = 32
-TC = 256
+TR = 256
+TC = 32
 FENCE = 64
 SEARCH_BYTES = 17
 PERMUTE_BYTES = 33
 CELL_BITS = 20
+SCREEN_BATCH = 8
+STATS = {"recount": 0, "big_buckets": 0}
+PT = 256
+PCOLS = 8
+PCAP = PT * PCOLS
+SCREEN_BYTES = 3
+BUCKET_BYTES = 25
 
-SOURCE = r"""
-typedef unsigned long long u64;
-typedef long long i64;
-#define TR 32
-#define SIGN 0x8000000000000000ULL
+CUDA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cuda")
 
-__device__ __forceinline__ u64 flip_key(u64 u){
-  return u ^ ((0ULL - (u >> 63)) | SIGN);
-}
 
-__device__ __forceinline__ bool skipped_bits(u64 u){
-  const u64 u2 = u << 1;
-  return u2 == 0ULL || u2 > 0xFFE0000000000000ULL;
-}
+def read_cuda(name):
+    """A CUDA source vendored from hypercom-core (include/hypercom/gpu, with keys.h; hypercom-core's tools/vendor.py --gpu)"""
+    with open(os.path.join(CUDA_DIR, "hypercom", "gpu", name), encoding="utf-8") as fh:
+        return fh.read()
 
-__device__ __forceinline__ i64 lam_value(const unsigned short *lam, i64 t0, i64 ii, i64 jj){
-  const i64 I = ii >> 3, J = jj >> 3;
-  i64 o;
-  if(I <= J) o = t0 + 384 * (J * (J + 1) / 2 + I) + 6 * (8 * (jj & 7) + (ii & 7));
-  else o = t0 + 384 * (I * (I + 1) / 2 + J) + 6 * (8 * (ii & 7) + (jj & 7));
-  const unsigned short *p = lam + (o >> 1);
-  return (i64) p[0] | ((i64) p[1] << 16) | ((i64) p[2] << 32);
-}
 
-// The key of entry (ii, jj) of a block, 0 if skipped: from Q = (a b) / F (mode 0) or from Lambda's tiles (mode 1)
-__device__ __forceinline__ u64 entry_key(int mode, const double *F, const unsigned short *lam, i64 off, i64 t0, i64 s, i64 st, i64 ii,
-                                         i64 jj, const double *a, const double *b, int net, const i64 *c1, const i64 *c2, i64 sgn){
-  if(ii == jj) return 0ULL;
-  if(mode == 1) return ((u64) (c1[st + ii] + c2[st + jj] + sgn * lam_value(lam, t0, ii, jj))) ^ SIGN;
-  const double f = F[off + jj * s + ii];
-  const double v = net ? f : __ddiv_rn(__dmul_rn(a[st + ii], b[st + jj]), f);
-  const u64 u = (u64) __double_as_longlong(v);
-  return skipped_bits(u) ? 0ULL : flip_key(u);
-}
+SOURCE = read_cuda("grid.cuh")
 
-#define KEY_ARGS int mode, const double *F, const unsigned short *lam, const i64 *toff, const double *a, const double *b, int net, \
-                 const i64 *c1, const i64 *c2, i64 sgn
-#define TILE_ARGS const i64 *tb, const i64 *tr0, const i64 *tc0, const i64 *sizes, const i64 *starts, const i64 *offsets
-#define TILE_SETUP const i64 t = blockIdx.x, blk = tb[t], s = sizes[blk], st = starts[blk], off = offsets[blk], \
-                   t0 = mode == 1 ? toff[blk] : 0, c = tc0[t] + threadIdx.x, r0 = tr0[t], r1 = min(r0 + TR, s); \
-                   const bool in = c < s
-#define KEY(r) entry_key(mode, F, lam, off, t0, s, st, r, c, a, b, net, c1, c2, sgn)
 
-extern "C" __global__ void write_keys(KEY_ARGS, TILE_ARGS, u64 *keys){
-  TILE_SETUP;
-  if(!in) return;
-  for(i64 r = r0; r < r1; ++r) keys[off + r * s + c] = KEY(r);
-}
+RANK_SOURCE = read_cuda("rank.cuh")
+CAP0 = 256 * 16
+CAP1 = 512 * 16
+IDX_BITS = 14
+_rank_module = None
 
-__device__ __forceinline__ u64 warp_sum(u64 v);
 
-// write_keys, and each row's and column's valid entries counted (per warp and per thread over the tile, then atomics)
-extern "C" __global__ void write_keys_counts(KEY_ARGS, TILE_ARGS, u64 *keys, u64 *row_cnt, u64 *col_cnt){
-  TILE_SETUP;
-  u64 cc = 0;
-  for(i64 r = r0; r < r1; ++r){
-    u64 one = 0;
-    if(in){
-      const u64 k = KEY(r);
-      keys[off + r * s + c] = k;
-      one = k != 0ULL;
-    }
-    cc += one;
-    const u64 wc = warp_sum(one);
-    if((threadIdx.x & 31) == 0 && wc) atomicAdd(row_cnt + st + r, wc);
-  }
-  if(in && cc) atomicAdd(col_cnt + st + c, cc);
-}
+def rank_module():
+    """The CUB block-sort kernels of bucket ranking, compiled with CuPy's CCCL headers, and their shared memory bytes"""
+    global _rank_module
+    if _rank_module is None:
+        import os
+        inc = os.path.join(os.path.dirname(cp.__file__), "_core", "include", "cupy", "_cccl")
+        mod = cp.RawModule(code=RANK_SOURCE, options=("--std=c++17", "-I" + os.path.join(inc, "cub"), "-I" + os.path.join(inc, "libcudacxx"),
+                                                      "-I" + inc, "-I" + CUDA_DIR))
+        sz = cp.zeros(2, dtype=cp.uint32)
+        mod.get_function("smem_bytes")((1,), (1,), (sz,))
+        sz = [int(x) for x in sz.get()]
+        for name, b in (("rank_buckets0", sz[0]), ("rank_buckets1", sz[1])):
+            mod.get_function(name).max_dynamic_shared_size_bytes = b
+        _rank_module = (mod, sz)
+    return _rank_module
 
-extern "C" __global__ void take_fences(const u64 *sorted, i64 total, i64 nf, i64 W, u64 *fences){
-  const i64 f = (i64) blockIdx.x * blockDim.x + threadIdx.x;
-  if(f < nf) fences[f] = sorted[f * W];
-}
+def nvrtc_options(*extra):
+    """NVRTC options of the grid kernels: C++17, the vendored headers (keys.h) on the include path"""
+    return ("--std=c++17", "-I" + CUDA_DIR) + tuple(extra)
 
-// The first fence not below the start of each cell of 2^sh keys from kmin (and nf past the last cell)
-extern "C" __global__ void index_cells(const u64 *fences, i64 nf, u64 kmin, i64 sh, i64 ncell, i64 *cell){
-  const i64 c = (i64) blockIdx.x * blockDim.x + threadIdx.x;
-  if(c > ncell) return;
-  if(c == ncell){
-    cell[c] = nf;
-    return;
-  }
-  const u64 k = kmin + ((u64) c << sh);
-  i64 lo = 0, hi = nf;
-  while(lo < hi){
-    const i64 m = (lo + hi) >> 1;
-    if(fences[m] < k) lo = m + 1;
-    else hi = m;
-  }
-  cell[c] = lo;
-}
-
-// The lower bound of key k (a valid key, in [kmin, kmax]) in the sorted keys: its cell gives the fences to search, the first fence
-// not below k gives a window of W keys
-__device__ __forceinline__ i64 lower_bound(const u64 *sorted, i64 total, const u64 *fences, i64 nf, i64 W, u64 k, u64 kmin, i64 sh,
-                                           const i64 *cell){
-  const i64 cl = (i64) ((k - kmin) >> sh);
-  i64 lo = cell[cl], hi = cell[cl + 1];
-  while(lo < hi){
-    const i64 m = (lo + hi) >> 1;
-    if(fences[m] < k) lo = m + 1;
-    else hi = m;
-  }
-  if(lo == 0) return 0;
-  i64 x = (lo - 1) * W + 1, y = min(lo * W, total);
-  while(x < y){
-    const i64 m = (x + y) >> 1;
-    if(sorted[m] < k) x = m + 1;
-    else y = m;
-  }
-  return x;
-}
-
-__device__ __forceinline__ u64 warp_sum(u64 v){
-  for(int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, o);
-  return v;
-}
-
-extern "C" __global__ void rank_sums(KEY_ARGS, TILE_ARGS, const u64 *sorted, i64 total, const u64 *fences, i64 nf, i64 W, i64 z,
-                                     u64 kmin, i64 sh, const i64 *cell, u64 *row_sum, u64 *row_cnt, u64 *col_sum, u64 *col_cnt){
-  TILE_SETUP;
-  u64 cs = 0, cc = 0;
-  for(i64 r = r0; r < r1; ++r){
-    u64 v = 0, one = 0;
-    if(in){
-      const u64 k = KEY(r);
-      if(k){
-        v = (u64) (lower_bound(sorted, total, fences, nf, W, k, kmin, sh, cell) - z);
-        one = 1;
-      }
-    }
-    cs += v;
-    cc += one;
-    const u64 ws = warp_sum(v), wc = warp_sum(one);
-    if((threadIdx.x & 31) == 0 && wc){
-      atomicAdd(row_sum + st + r, ws);
-      atomicAdd(row_cnt + st + r, wc);
-    }
-  }
-  if(in && cc){
-    atomicAdd(col_sum + st + c, cs);
-    atomicAdd(col_cnt + st + c, cc);
-  }
-}
-
-// Each sorted key's min rank - 1 (the first position of its run, minus the z skipped keys before it) added to its entry's row and
-// column sums (integer atomics on arrays that stay in the L2 cache). A key equal to the one before it searches back for the start of
-// its run; an entry's block, row and column come from its position (blocks found by binary search, rows by 32-bit division)
-extern "C" __global__ void sorted_sums(const u64 *sorted, const u64 *idx, i64 total, i64 z, const i64 *sizes, const i64 *starts,
-                                       const i64 *offsets, i64 nblocks, u64 *row_sum, u64 *col_sum){
-  const i64 v = (i64) blockIdx.x * blockDim.x + threadIdx.x;
-  if(v < z || v >= total) return;
-  const u64 k = sorted[v];
-  i64 lo = v;
-  if(v > z && sorted[v - 1] == k){
-    lo = z;
-    i64 hi = v;
-    while(lo < hi){
-      const i64 m = (lo + hi) >> 1;
-      if(sorted[m] < k) lo = m + 1;
-      else hi = m;
-    }
-  }
-  const u64 rank = (u64) (lo - z), p = idx[v];
-  i64 b0 = 0, b1 = nblocks;
-  while(b1 - b0 > 1){
-    const i64 m = (b0 + b1) >> 1;
-    if((u64) offsets[m] <= p) b0 = m;
-    else b1 = m;
-  }
-  const u64 q = p - (u64) offsets[b0];
-  const i64 s = sizes[b0], st = starts[b0];
-  i64 ii, jj;
-  if(q < 0xFFFFFFFFULL){
-    const unsigned int q32 = (unsigned int) q, s32 = (unsigned int) s, i32 = q32 / s32;
-    ii = i32;
-    jj = q32 - i32 * s32;
-  } else {
-    ii = (i64) (q / (u64) s);
-    jj = (i64) q - ii * s;
-  }
-  atomicAdd(row_sum + st + ii, rank);
-  atomicAdd(col_sum + st + jj, rank);
-}
-
-__device__ __forceinline__ i64 locate(u64 key, u64 lo, i64 cshift, u64 mask, i64 ncoarse, const u64 *cell_base, const u64 *cell_shift,
-                                      i64 nb){
-  if(key < lo) return 0;
-  const u64 x = key - lo, cl = x >> cshift;
-  if(cl >= (u64) ncoarse) return nb + 1;
-  return (i64) (cell_base[cl] + ((x & mask) >> cell_shift[cl]));
-}
-
-#define BUCKET_ARGS u64 lo, i64 cshift, u64 mask, i64 ncoarse, const u64 *cell_base, const u64 *cell_shift, i64 nb
-#define LOCATE(k) locate(k, lo, cshift, mask, ncoarse, cell_base, cell_shift, nb)
-
-// R's key sample: every step-th entry of each block counted column-major from its first
-extern "C" __global__ void sample_keys(KEY_ARGS, const i64 *sizes, const i64 *starts, const i64 *offsets, const i64 *sfirst, i64 nblocks,
-                                       i64 step, i64 ns, u64 *skeys){
-  const i64 k = (i64) blockIdx.x * blockDim.x + threadIdx.x;
-  if(k >= ns) return;
-  i64 lo = 0, hi = nblocks;
-  while(hi - lo > 1){
-    const i64 m = (lo + hi) >> 1;
-    if(sfirst[m] <= k) lo = m;
-    else hi = m;
-  }
-  const i64 blk = lo, s = sizes[blk], st = starts[blk], off = offsets[blk], t0 = mode == 1 ? toff[blk] : 0;
-  const i64 q = (k - sfirst[blk]) * step, jj = q / s, ii = q - jj * s;
-  skeys[k] = entry_key(mode, F, lam, off, t0, s, st, ii, jj, a, b, net, c1, c2, sgn);
-}
-
-extern "C" __global__ void count_buckets(KEY_ARGS, TILE_ARGS, BUCKET_ARGS, u64 *cnt){
-  TILE_SETUP;
-  if(!in) return;
-  for(i64 r = r0; r < r1; ++r){
-    const u64 k = KEY(r);
-    if(k) atomicAdd(cnt + LOCATE(k), 1ULL);
-  }
-}
-
-extern "C" __global__ void bound_sums(KEY_ARGS, TILE_ARGS, BUCKET_ARGS, const u64 *start, u64 *row_lo, u64 *row_hi, u64 *row_cnt,
-                                      u64 *col3){
-  TILE_SETUP;
-  u64 cl = 0, ch = 0, cskip = 0;
-  for(i64 r = r0; r < r1; ++r){
-    u64 l = 0, h = 0, one = 0;
-    if(in){
-      const u64 k = KEY(r);
-      if(k){
-        const i64 d = LOCATE(k);
-        l = start[d];
-        h = start[d + 1];
-        one = 1;
-      } else {
-        ++cskip;
-      }
-    }
-    cl += l;
-    ch += h;
-    const u64 wl = warp_sum(l), wh = warp_sum(h), wc = warp_sum(one);
-    if((threadIdx.x & 31) == 0 && wc){
-      atomicAdd(row_lo + st + r, wl);
-      atomicAdd(row_hi + st + r, wh);
-      atomicAdd(row_cnt + st + r, wc);
-    }
-  }
-  if(in){
-    atomicAdd(col3 + 3 * (st + c), cl);
-    atomicAdd(col3 + 3 * (st + c) + 1, ch);
-    atomicAdd(col3 + 3 * (st + c) + 2, cskip);
-  }
-}
-"""
 
 _module = None
 
@@ -302,7 +96,8 @@ _module = None
 def module():
     global _module
     if _module is None:
-        _module = cp.RawModule(code=SOURCE, options=("--std=c++14",))
+        div = "-DINTDIV=0" if os.environ.get("HYPERCOM_GPU_DIV", "") == "fp64" else "-DINTDIV=1"
+        _module = cp.RawModule(code=SOURCE, options=nvrtc_options(div))
     return _module
 
 
@@ -323,17 +118,94 @@ def gpu_budget():
     return int(min(free + pool.free_bytes(), MEMORY_FRACTION * total))
 
 
+UPLOAD_CHUNK = 32 << 20
+
+
+def upload(x):
+    """A host array copied to the GPU in chunks through two pinned buffers of UPLOAD_CHUNK bytes, each reused once its copy has
+    finished (cp.asarray stages the whole array in pinned memory, which CuPy's pinned pool then keeps: as much host memory again as
+    the array)"""
+    import cupyx
+    x = np.ascontiguousarray(x)
+    out = cp.empty(x.shape, dtype=x.dtype)
+    flat_in = x.reshape(-1)
+    flat_out = out.reshape(-1)
+    step = max(1, UPLOAD_CHUNK // x.dtype.itemsize)
+    stage = [cupyx.empty_pinned(min(step, flat_in.size), dtype=x.dtype) for _ in range(2)]
+    done = [None, None]
+    for c, i in enumerate(range(0, flat_in.size, step)):
+        j = min(i + step, flat_in.size)
+        b = c % 2
+        if done[b] is not None:
+            done[b].synchronize()
+        np.copyto(stage[b][:j - i], flat_in[i:j])
+        flat_out[i:j].set(stage[b][:j - i])
+        done[b] = cp.cuda.Event()
+        done[b].record()
+    cp.cuda.Device().synchronize()
+    del stage
+    cp.get_default_pinned_memory_pool().free_all_blocks()
+    return out
+
+
+def gpu_factors(inf_mat):
+    """The factors of a factored influence matrix on the GPU, kept on it: the incidence by node (hyperedges ascending, as the core's
+    node_incidence), Y = H / Delta in that order, Z hyperedge-major (Zen[e N + node]), r (1 - r), rs, delta"""
+    import scipy.sparse
+    f = getattr(inf_mat, "_gpu_factors", None)
+    if f is not None:
+        return f
+    N = len(inf_mat.nodes)
+    E = len(inf_mat.hp) - 1
+    H = scipy.sparse.csc_matrix((np.asarray(inf_mat.hx, dtype=np.float64), np.asarray(inf_mat.hi), np.asarray(inf_mat.hp)), shape=(N, E))
+    H = H.tocsr()
+    H.sort_indices()
+    ny = H.data / np.repeat(np.asarray(inf_mat.delta, dtype=np.float64), np.diff(H.indptr))
+    Zt = upload(np.asarray(inf_mat.Zt, dtype=np.float64))
+    Zen = cp.ascontiguousarray(Zt.T)
+    del Zt
+    c = 1.0 - float(inf_mat.r)
+    f = {"nptr": cp.asarray(H.indptr.astype(np.int64)), "nedge": cp.asarray(H.indices.astype(np.int32)), "ny": cp.asarray(ny), "Zen": Zen,
+         "N": N, "r": float(inf_mat.r), "rc": float(inf_mat.r) * c, "rs": cp.asarray(np.asarray(inf_mat.rs, dtype=np.float64)),
+         "delta": cp.asarray(np.asarray(inf_mat.delta, dtype=np.float64))}
+    inf_mat._gpu_factors = f
+    return f
+
+
+def blocks_gpu(inf_mat, layout):
+    """The exact kernels' within-sample blocks of F made on the GPU from the factors (fill_blocks: the core's fill_block entry for
+    entry), column-major per block as layout.blocks; the host holds none"""
+    f = gpu_factors(inf_mat)
+    out = cp.empty(layout.total, dtype=cp.float64)
+    cell = np.ascontiguousarray(layout.node_idx, dtype=np.int32)
+    fn = module().get_function("fill_blocks")
+    for b, s in enumerate(layout.sizes.tolist()):
+        if s == 0:
+            continue
+        st, off = int(layout.starts[b]), int(layout.offsets[b])
+        cell_b = cp.asarray(cell[st:st + s])
+        fn((-(-s // 32), -(-s // 32)), (256,), (cell_b, np.int64(s), f["nptr"], f["nedge"], f["ny"], f["Zen"], np.int64(f["N"]), f["rs"],
+                                                 f["delta"], np.float64(f["r"]), np.float64(f["rc"]), out[off:off + s * s]))
+    return out
+
+
 class GpuLayout:
     """A layout's arrays on the GPU: the influence blocks or Λ's tiles (as uint16 words), block sizes, starts and offsets, and the
     tiles of TR x TC entries the kernels take"""
 
     def __init__(self, layout):
         self.mode = 0 if layout.lam is None else 1
-        self.F = cp.asarray(layout.blocks) if self.mode == 0 else cp.zeros(1)
+        if self.mode == 0:
+            self.F = layout.gpu_blocks if layout.gpu_blocks is not None else upload(layout.blocks)
+        else:
+            self.F = cp.zeros(1)
         if self.mode == 1:
-            raw = layout.lam.bytes
-            raw = raw if len(raw) % 2 == 0 else np.concatenate([raw, np.zeros(1, dtype=np.uint8)])
-            self.lam = cp.asarray(raw.view(np.uint16))
+            if layout.lam.gpu_words is not None:
+                self.lam = layout.lam.gpu_words
+            else:
+                raw = layout.lam.bytes
+                raw = raw[:len(raw) - 1] if len(raw) % 2 else raw
+                self.lam = upload(raw.view(np.uint16))
             self.toff = cp.asarray(layout.lam.toff.astype(np.int64))
         else:
             self.lam = cp.zeros(1, dtype=cp.uint16)
@@ -372,7 +244,7 @@ def key_args(g, a, b, net, c1, c2, sgn):
 
 
 def resident_bytes(layout):
-    return layout.total * 8 if layout.lam is None else len(layout.lam.bytes)
+    return layout.total * 8 if layout.lam is None else layout.lam.size
 
 
 def permutation_sort(keys):
@@ -395,7 +267,7 @@ def rank_grid_gpu(layout, g, ka, permute=True):
     keys = cp.empty(total, dtype=cp.uint64)
     if permute:
         out = cp.zeros((4, n), dtype=cp.uint64)
-        mod.get_function("write_keys_counts")((g.ntiles,), (TC,), ka + g.tiles() + (keys, out[1], out[3]))
+        mod.get_function("write_keys_counts")((g.ntiles,), (TR,), ka + g.tiles() + (keys, out[1], out[3]))
         idx = permutation_sort(keys)
         if idx is not None:
             z = int(cp.searchsorted(keys, cp.asarray([1], dtype=cp.uint64), side="left")[0])
@@ -404,7 +276,7 @@ def rank_grid_gpu(layout, g, ka, permute=True):
             sums = out.get().astype(np.int64)
             del keys, idx, out
             return sums[0], sums[1], sums[2], sums[3], total - z
-    mod.get_function("write_keys")((g.ntiles,), (TC,), ka + g.tiles() + (keys,))
+    mod.get_function("write_keys")((g.ntiles,), (TR,), ka + g.tiles() + (keys,))
     keys.sort()
     z = int(cp.searchsorted(keys, cp.asarray([1], dtype=cp.uint64), side="left")[0])
     nf = -(-total // FENCE)
@@ -418,7 +290,7 @@ def rank_grid_gpu(layout, g, ka, permute=True):
         cell = cp.empty(ncell + 1, dtype=cp.int64)
         mod.get_function("index_cells")((-(-(ncell + 1) // 256),), (256,), (fences, np.int64(nf), np.uint64(kmin), np.int64(sh),
                                                                            np.int64(ncell), cell))
-        mod.get_function("rank_sums")((g.ntiles,), (TC,), ka + g.tiles() + (keys, np.int64(total), fences, np.int64(nf), np.int64(FENCE),
+        mod.get_function("rank_sums")((g.ntiles,), (TR,), ka + g.tiles() + (keys, np.int64(total), fences, np.int64(nf), np.int64(FENCE),
                                                                            np.int64(z), np.uint64(kmin), np.int64(sh), cell, out[0],
                                                                            out[1], out[2], out[3]))
         del cell
@@ -428,8 +300,231 @@ def rank_grid_gpu(layout, g, ka, permute=True):
     return sums[0], sums[1], sums[2], sums[3], total - z
 
 
-def rank_sums_gpu(layout, A, B, lig, rec, permute=True):
-    """Integer rank sums of every exact grid on the GPU, as kernel_cpu.rank_grids returns them"""
+SMEM_COUNT = 98304
+_sms = {}
+
+
+def count_grid():
+    """Persistent CTAs of count_smem: one per streaming multiprocessor (96 KB of shared memory each)"""
+    if "n" not in _sms:
+        _sms["n"] = cp.cuda.Device().attributes["MultiProcessorCount"]
+        module().get_function("count_smem").max_dynamic_shared_size_bytes = SMEM_COUNT
+    return _sms["n"]
+
+
+def count_smem(g, ka, bk, cnt, ids=None, row_cnt=None, col_cnt=None, valid=None):
+    """Bucket counts of one grid with shared-memory privatized counters (count_smem); ids and row / column counts when given"""
+    dummy_u16 = ids if ids is not None else cp.empty(1, dtype=cp.uint16)
+    dummy_u64 = cp.empty(1, dtype=cp.uint64)
+    module().get_function("count_smem")((count_grid(),), (1024,), ka + g.tiles() + (np.int64(g.ntiles),) + bk +
+                                        (np.int32(ids is not None), np.int32(row_cnt is not None), cnt, dummy_u16,
+                                         row_cnt if row_cnt is not None else dummy_u64, col_cnt if col_cnt is not None else dummy_u64,
+                                         valid), shared_mem=SMEM_COUNT)
+
+
+def table_batches(layout, g, kargs, G, threads):
+    """R's bucket tables of G grids, one batch ahead of the caller
+
+    `table_batches` yields (grids, params, cell_base, cell_shift, key_args) per batch of SCREEN_BATCH grids: their indices, the (lo,
+    cshift, mask, ncoarse, nb) rows, the cell tables on the GPU and each grid's key arguments (made once: in memory mode they hold
+    the grid's key parts)
+
+    The GPU samples a batch's keys (R's sample: every step-th entry of each block, column-major from its first) into one pinned copy;
+    the core builds the tables on CPU threads without the GIL (make_buckets_batch) while the caller's GPU work on the batch before
+    runs. kargs(k) gives grid k's key arguments.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    import cupyx
+    from hypercom import _core
+    mod = module()
+    step = buckets.sample_step(layout.total)
+    sfirst = buckets.sample_count(layout.sizes, step)
+    ns = int(sfirst[-1])
+    nbl = np.int64(len(layout.sizes))
+    sfirst_gpu = cp.asarray(sfirst)
+    P = min(SCREEN_BATCH, G)
+    cells = 1 << buckets.COARSE_BITS
+    skeys = cp.empty((P, ns), dtype=cp.uint64)
+    hkeys = [cupyx.empty_pinned((P, ns), dtype=np.uint64) for _ in range(2)]
+    cbase = [np.empty((P, cells), dtype=np.uint64) for _ in range(2)]
+    cshift = [np.empty((P, cells), dtype=np.uint64) for _ in range(2)]
+    params = [np.empty((P, 5), dtype=np.uint64) for _ in range(2)]
+
+    kas = [None, None]
+
+    def sample(batch, buf):
+        kas[buf] = [kargs(k) for k in batch]
+        for p, k in enumerate(batch):
+            mod.get_function("sample_keys")((-(-ns // 256),), (256,), kas[buf][p] + (g.sizes, g.starts, g.offsets, sfirst_gpu, nbl,
+                                                                                  np.int64(step), np.int64(ns), skeys[p]))
+        skeys[:len(batch)].get(out=hkeys[buf][:len(batch)])
+
+    def tables(buf, m):
+        _core.make_buckets_batch(hkeys[buf][:m], ns, cbase[buf], cshift[buf], params[buf], threads)
+
+    batches = [range(i, min(i + P, G)) for i in range(0, G, P)]
+    with ThreadPoolExecutor(1) as pool:
+        sample(batches[0], 0)
+        fut = pool.submit(tables, 0, len(batches[0]))
+        for bi, batch in enumerate(batches):
+            buf = bi % 2
+            fut.result()
+            cb_gpu = cp.asarray(cbase[buf][:len(batch)])
+            cs_gpu = cp.asarray(cshift[buf][:len(batch)])
+            par = params[buf][:len(batch)].copy()
+            ka = kas[buf]
+            if bi + 1 < len(batches):
+                sample(batches[bi + 1], 1 - buf)
+                fut = pool.submit(tables, 1 - buf, len(batches[bi + 1]))
+            yield batch, par, cb_gpu, cs_gpu, ka
+
+
+class BucketWork:
+    """Buffers of bucket ranking on the GPU, kept from grid to grid: counts, starts and cursors (32-bit), the entries' keys and
+    positions by bucket (12 B per entry), the bucket lists and the four sums"""
+
+    def __init__(self, layout):
+        m = buckets.IDS_MAX + 2
+        self.m = m
+        self.cnt = cp.empty(m, dtype=cp.uint32)
+        self.start = cp.empty(m + 1, dtype=cp.uint32)
+        self.cursor = cp.empty(m, dtype=cp.uint32)
+        self.bkeys = cp.empty(layout.total, dtype=cp.uint64)
+        self.bpos = cp.empty(layout.total, dtype=cp.uint32)
+        self.skeys = cp.empty(layout.total, dtype=cp.uint64)
+        self.spos = cp.empty(layout.total, dtype=cp.uint32)
+        self.nsup = -(-m // 256)
+        self.scursor = cp.empty(self.nsup, dtype=cp.uint32)
+        self.nch = cp.empty(self.nsup + 1, dtype=cp.uint32)
+        self.chunks = cp.empty(3 * (layout.total // PCAP + self.nsup + 1), dtype=cp.uint32)
+        self.lists = cp.empty(3 * m, dtype=cp.uint32)
+        self.nl = cp.zeros(5, dtype=cp.uint32)
+        self.wide = cp.empty(m, dtype=cp.uint32)
+        self.out = cp.zeros((4, layout.n), dtype=cp.uint64)
+        self.valid = cp.zeros(1, dtype=cp.uint64)
+        self.flag = self.nl[4:5]
+        self.spare = cp.zeros(1, dtype=cp.uint32)
+        self.total = cp.zeros(1, dtype=cp.uint64)
+
+
+def partitioned_scatter(layout, g, w, ka, bk, m):
+    """Each valid entry's key and position into its bucket's slots in two partition passes (scatter_super, scatter_fine)"""
+    mod = module()
+    pt = part_tiles(layout, g)
+    nsup = -(-m // 256)
+    sidx = cp.minimum(cp.arange(nsup, dtype=cp.int64) * 256, m)
+    w.scursor[:nsup] = w.start[sidx]
+    mod.get_function("scatter_super")((pt[0].size,), (PT,), ka + pt + (g.sizes, g.starts, g.offsets) + bk + (w.scursor, w.skeys, w.spos),
+                                      shared_mem=part_smem())
+    mod.get_function("chunk_counts")((-(-nsup // 256),), (256,), (w.start, np.int64(m), np.int64(nsup), w.nch[1:]))
+    w.nch[0] = 0
+    w.nch[1:nsup + 1] = cp.cumsum(w.nch[1:nsup + 1])
+    mod.get_function("make_chunks")((nsup,), (128,), (w.start, np.int64(m), np.int64(nsup), w.nch, w.chunks))
+    nmax = layout.total // PCAP + nsup
+    mod.get_function("scatter_fine")((nmax,), (PT,), (w.chunks, w.nch[nsup:]) + (w.skeys, w.spos) + bk + (w.cursor, w.bkeys, w.bpos),
+                                     shared_mem=part_smem())
+
+
+_part = {}
+
+
+def part_smem():
+    if "smem" not in _part:
+        out = cp.zeros(1, dtype=cp.uint32)
+        module().get_function("part_smem_bytes")((1,), (1,), (out,))
+        _part["smem"] = int(out.get()[0])
+        for name in ("scatter_super", "scatter_fine"):
+            module().get_function(name).max_dynamic_shared_size_bytes = _part["smem"]
+    return _part["smem"]
+
+
+def part_tiles(layout, g):
+    """Tiles of PT rows x PCOLS columns (pass A of the partitioned scatter)"""
+    if getattr(g, "ptiles", None) is None:
+        tb, tr0, tc0 = [], [], []
+        for blk, sz in enumerate(layout.sizes.tolist()):
+            r = np.arange(0, sz, PT)
+            c = np.arange(0, sz, PCOLS)
+            tb.append(np.full(len(r) * len(c), blk))
+            tr0.append(np.repeat(r, len(c)))
+            tc0.append(np.tile(c, len(r)))
+        g.ptiles = tuple(cp.asarray(np.concatenate(x).astype(np.int64)) for x in (tb, tr0, tc0))
+    return g.ptiles
+
+
+def bucket_rank_grid(layout, g, w, ka, par, cb_gpu, cs_gpu, out=None, K_out=None, global_count=False, status=None):
+    """Integer rank sums and counts of one grid by bucket ranking
+
+    `bucket_rank_grid` returns the row sums, row counts, column sums and column counts (NumPy) and K; or, given out (a zeroed 4 x n
+    uint64 GPU array) and K_out (one uint64 on the GPU), adds them there and returns None, so many grids' sums come back at once
+
+    Pass 1 counts each bucket's valid entries and each row's and column's (count_smem, shared-memory counts; count_cells32 when they
+    overflow); a one-CTA scan gives each bucket's start (the valid entries below it); a two-pass partitioned scatter writes each entry's
+    key and position into its bucket; each bucket is ranked in one CTA (rank_buckets0 / 1) and its entries' min ranks - 1 added to
+    their rows and columns. Buckets above CAP1 entries or wider than 64 - IDX_BITS bits are ranked by a sort of their keys (add_ranks).
+    The same integer sums as a global sort. One wait for the GPU per grid (the bucket lists' sizes and the overflow flag), or none
+    with status (a GPU array of 5): the grid's list sizes and flag go there and the caller redoes the grids that need the fallbacks.
+    """
+    mod = module()
+    rmod, smem = rank_module()
+    lo, csh, mask, ncoarse, nb = (int(x) for x in par)
+    bk = (np.uint64(lo), np.int64(csh), np.uint64(mask), np.int64(ncoarse), cb_gpu, cs_gpu, np.int64(nb))
+    m = nb + 2
+    nbl = np.int32(len(layout.sizes))
+    sums = w.out if out is None else out
+    total = w.total if K_out is None else K_out
+    w.cnt[:m].fill(0)
+    if out is None:
+        sums.fill(0)
+    w.nl.fill(0)
+    w.valid.fill(0)
+    if global_count:
+        mod.get_function("count_cells32")((g.ntiles,), (TR,), ka + g.tiles() + bk + (w.cnt, sums[1], sums[3]))
+        mod.get_function("scan_counts")((1,), (1024,), (w.cnt, np.int64(m), w.valid, w.spare, np.int32(0), w.total, w.start, total))
+    else:
+        count_smem(g, ka, bk, w.cnt, None, sums[1], sums[3], w.valid)
+        mod.get_function("scan_counts")((1,), (1024,), (w.cnt, np.int64(m), w.valid, w.flag, np.int32(0), w.total, w.start, total))
+    w.cursor[:m] = w.start[:m]
+    partitioned_scatter(layout, g, w, ka, bk, m)
+    mod.get_function("classify_buckets")((-(-m // 256),), (256,), (w.start, np.int64(m), np.int64(CAP0), np.int64(CAP1), w.lists, w.nl))
+    args = (w.nl, w.start, w.bkeys, w.bpos, g.sizes, g.starts, g.offsets, nbl, sums[0], sums[2], w.wide, w.nl[3:])
+    rmod.get_function("rank_buckets0")((m,), (256,), (w.lists,) + args, shared_mem=smem[0])
+    rmod.get_function("rank_buckets1")((m,), (512,), (w.lists[m:],) + args, shared_mem=smem[1])
+    if status is not None:
+        status[:] = w.nl
+        return None
+    nl = w.nl.get()
+    if nl[4]:
+        STATS["recount"] += 1
+        sums.fill(0)
+        return bucket_rank_grid(layout, g, w, ka, par, cb_gpu, cs_gpu, out, K_out, global_count=True)
+    rest = []
+    if nl[2]:
+        rest.append(w.lists[2 * m:2 * m + int(nl[2])])
+    if nl[3]:
+        rest.append(w.wide[:int(nl[3])])
+    if rest:
+        STATS["big_buckets"] += 1
+        st = w.start.get()
+        for d in cp.concatenate(rest).get().tolist():
+            b0, b1 = int(st[d]), int(st[d + 1])
+            keys = w.bkeys[b0:b1]
+            order = cp.argsort(keys)
+            sk = keys[order]
+            rank = (b0 + cp.searchsorted(sk, sk, side="left")).astype(cp.uint64)
+            pos = w.bpos[b0:b1][order]
+            mod.get_function("add_ranks")((-(-(b1 - b0) // 256),), (256,), (rank, pos, np.int64(b1 - b0), g.sizes, g.starts, g.offsets,
+                                                                            np.int64(len(layout.sizes)), sums[0], sums[2]))
+    if out is not None:
+        return None
+    s4 = sums.get().astype(np.int64)
+
+    return s4[0], s4[1], s4[2], s4[3], int(total.get()[0])
+
+
+def rank_sums_gpu(layout, A, B, lig, rec, permute=True, method=None, threads=16):
+    """Integer rank sums of every exact grid on the GPU, as kernel_cpu.rank_grids returns them; method "bucket" (bucket ranking, the
+    default below 2^32 entries) or "sort" (a global sort, with the permutation or, permute=False, the fenced search)"""
     g = gpu_layout(layout)
     G = len(lig)
     sums = [np.zeros((G, layout.n), dtype=np.int64) for _ in range(4)]
@@ -437,23 +532,42 @@ def rank_sums_gpu(layout, A, B, lig, rec, permute=True):
     At = cp.asarray(np.ascontiguousarray(A.T))
     Bc = cp.asarray(np.ascontiguousarray(B))
     ones = cp.ones(layout.n)
-    for k in range(G):
+
+    def kargs(k):
         net = bool(lig[k] < 0)
-        ka = key_args(g, ones if net else At[lig[k]], ones if net else Bc[rec[k]], net, None, None, 1)
-        rs, rc, cs, cc, K[k] = rank_grid_gpu(layout, g, ka, permute)
+        return key_args(g, ones if net else At[lig[k]], ones if net else Bc[rec[k]], net, None, None, 1)
+
+    if (method or rank_method(layout)) == "bucket":
+        w = BucketWork(layout)
+        for batch, par, cb_gpu, cs_gpu, kas in table_batches(layout, g, kargs, G, threads):
+            for p, k in enumerate(batch):
+                rs, rc, cs, cc, K[k] = bucket_rank_grid(layout, g, w, kas[p], par[p], cb_gpu[p], cs_gpu[p])
+                sums[0][k], sums[1][k], sums[2][k], sums[3][k] = rs, rc, cs, cc
+        return sums, K
+    for k in range(G):
+        rs, rc, cs, cc, K[k] = rank_grid_gpu(layout, g, kargs(k), permute)
         sums[0][k], sums[1][k], sums[2][k], sums[3][k] = rs, rc, cs, cc
 
     return sums, K
 
 
+def rank_method(layout):
+    """Bucket ranking below 2^32 entries (32-bit starts and positions) when its buffers fit, else the global sort; HYPERCOM_GPU_RANK
+    = "sort" forces the sort"""
+    import os
+    if os.environ.get("HYPERCOM_GPU_RANK", "") == "sort" or layout.total >= 2 ** 32:
+        return "sort"
+    return "bucket" if fits(layout, BUCKET_BYTES)[0] else "sort"
+
+
 def fits(layout, per_entry):
     need = resident_bytes(layout) + layout.total * per_entry + (64 << 20)
-    if layout.gpu is not None:
+    if layout.gpu is not None or layout.gpu_blocks is not None or (layout.lam is not None and layout.lam.gpu_words is not None):
         need -= resident_bytes(layout)
     return need <= gpu_budget(), need
 
 
-def score_grids_gpu(layout, A, B, lig, rec, threads, key_parts=None):
+def score_grids_gpu(layout, A, B, lig, rec, threads, key_parts=None, order=None):
     """Score many grids on the GPU
 
     `score_grids_gpu` returns the sender and receiver scores of a list of grids
@@ -479,8 +593,8 @@ def score_grids_gpu(layout, A, B, lig, rec, threads, key_parts=None):
         print(f"  grids of {layout.total} entries need ~{need / 2**30:.1f} GiB on the GPU, more than available: scoring on the CPU")
         if layout.lam is not None:
             from hypercom import f2
-            return f2.score_grids_lambda(layout, A, B, lig, rec, threads)
-        return kernel_cpu.score_grids_cpu(layout, A, B, lig, rec, threads)
+            return in_order(f2.score_grids_lambda(layout, A, B, lig, rec, threads), order)
+        return in_order(kernel_cpu.score_grids_cpu(layout, A, B, lig, rec, threads), order)
     g = gpu_layout(layout)
     G = len(lig)
     n = layout.n
@@ -491,6 +605,28 @@ def score_grids_gpu(layout, A, B, lig, rec, threads, key_parts=None):
     At_gpu = cp.asarray(At)
     Bc_gpu = cp.asarray(Bc)
     ones = cp.ones(n)
+    if rank_method(layout) == "bucket" and G > 0:
+        def kargs(k):
+            net = bool(lig[k] < 0)
+            if layout.lam is None:
+                return key_args(g, ones if net else At_gpu[lig[k]], ones if net else Bc_gpu[rec[k]], net, None, None, 1)
+            c1, c2 = key_parts(net, np.ones(n) if net else At[lig[k]], np.ones(n) if net else Bc[rec[k]])
+            return key_args(g, None, None, False, cp.asarray(c1), cp.asarray(c2), -1 if net else 1)
+
+        w = BucketWork(layout)
+        sums = cp.zeros((G, 4, n), dtype=cp.uint64)
+        Ks = cp.zeros(G, dtype=cp.uint64)
+        status = cp.zeros((G, 5), dtype=cp.uint32)
+        kept = {}
+        for batch, par, cb_gpu, cs_gpu, kas in table_batches(layout, g, kargs, G, threads):
+            for p, k in enumerate(batch):
+                bucket_rank_grid(layout, g, w, kas[p], par[p], cb_gpu[p], cs_gpu[p], sums[k], Ks[k:k + 1], status=status[k])
+                kept[k] = (kas[p], par[p], cb_gpu[p], cs_gpu[p])
+        st = status.get()
+        for k in np.nonzero(st[:, 2] | st[:, 3] | st[:, 4])[0].tolist():
+            sums[k].fill(0)
+            bucket_rank_grid(layout, g, w, *kept[k], sums[k], Ks[k:k + 1])
+        return tuple(finish(layout, "finish_scores", (sums, Ks), 2, G, order))
     for k in range(G):
         net = bool(lig[k] < 0)
         if layout.lam is None:
@@ -503,20 +639,26 @@ def score_grids_gpu(layout, A, B, lig, rec, threads, key_parts=None):
         sender[:, k] = kernel_cpu.rank_mean(rs, rc, denom)
         receiver[:, k] = kernel_cpu.rank_mean(cs, cc, denom)
 
-    return sender, receiver
+    return in_order((sender, receiver), order)
 
 
-def screen_grids_gpu(layout, A, B, lig, rec, threads, key_parts=None):
+def screen_grids_gpu(layout, A, B, lig, rec, threads, key_parts=None, order=None):
     """Bound the sender and receiver scores of many grids on the GPU, as screen_cpu.screen_blocks (or f2.screen_lambda in memory mode,
-    with key_parts) bounds them; four cell x grid arrays in layout order"""
+    with key_parts) bounds them; four cell x grid arrays in layout order
+
+    Bucket tables one batch ahead on CPU threads (table_batches). Per grid (fewer than 2^32 entries): bucket counts in shared memory
+    with each entry's bucket id (count_smem; a grid whose counts overflowed is counted again with global atomics), an exclusive scan,
+    each bucket's two bounds packed in one word, and the bound sums from the ids (bound_ids). The integer sums stay on the GPU until
+    the end.
+    """
     names = ["sender_lo", "sender_hi", "receiver_lo", "receiver_hi"]
-    ok, need = fits(layout, 1)
+    ok, need = fits(layout, SCREEN_BYTES)
     if not ok:
         print(f"  grids of {layout.total} entries need ~{need / 2**30:.1f} GiB on the GPU, more than available: screening on the CPU")
         if layout.lam is not None:
             from hypercom import f2
-            return f2.screen_lambda(layout, A, B, lig, rec, threads)
-        return screen_cpu.screen_blocks(layout, A, B, lig, rec, threads)
+            return in_order(f2.screen_lambda(layout, A, B, lig, rec, threads), order)
+        return in_order(screen_cpu.screen_blocks(layout, A, B, lig, rec, threads), order)
     if layout.lam is not None:
         from hypercom import f2
         f2.check_tiles(A, B, layout.lam.entries)
@@ -524,39 +666,85 @@ def screen_grids_gpu(layout, A, B, lig, rec, threads, key_parts=None):
     g = gpu_layout(layout)
     G = len(lig)
     n = layout.n
-    out = [np.empty((G, n)) for _ in range(4)]
-    step = buckets.sample_step(layout.total)
-    sfirst = buckets.sample_count(layout.sizes, step)
-    ns = int(sfirst[-1])
-    sfirst_gpu = cp.asarray(sfirst)
-    skeys = cp.empty(ns + 1, dtype=cp.uint64)
-    cell_base = np.empty(1 << buckets.COARSE_BITS, dtype=np.uint64)
-    cell_shift = np.empty(1 << buckets.COARSE_BITS, dtype=np.uint64)
+    if G == 0:
+        return {nm: np.empty((n, 0)) for nm in names}
+    small = layout.total < 2 ** 32
     At = np.ascontiguousarray(A.T)
     Bc = np.ascontiguousarray(B)
     At_gpu = cp.asarray(At)
     Bc_gpu = cp.asarray(Bc)
-    for k in range(G):
-        if layout.lam is None:
-            ka = key_args(g, At_gpu[lig[k]], Bc_gpu[rec[k]], False, None, None, 1)
-        else:
-            c1, c2 = key_parts(False, At[lig[k]], Bc[rec[k]])
-            ka = key_args(g, None, None, False, cp.asarray(c1), cp.asarray(c2), 1)
-        mod.get_function("sample_keys")((-(-ns // 256),), (256,), ka + (g.sizes, g.starts, g.offsets, sfirst_gpu,
-                                                                        np.int64(len(layout.sizes)), np.int64(step), np.int64(ns), skeys))
-        lo, cshift, mask, ncoarse, nb = buckets.make_buckets(skeys[:ns].get(), ns, cell_base, cell_shift)
-        bk = (np.uint64(lo), np.int64(cshift), np.uint64(mask), np.int64(ncoarse), cp.asarray(cell_base), cp.asarray(cell_shift),
-              np.int64(nb))
-        cnt = cp.zeros(nb + 2, dtype=cp.uint64)
-        mod.get_function("count_buckets")((g.ntiles,), (TC,), ka + g.tiles() + bk + (cnt,))
-        start = cp.zeros(nb + 3, dtype=cp.uint64)
-        start[1:] = cp.cumsum(cnt)
-        rows = cp.zeros((3, n), dtype=cp.uint64)
-        col3 = cp.zeros(3 * n, dtype=cp.uint64)
-        mod.get_function("bound_sums")((g.ntiles,), (TC,), ka + g.tiles() + bk + (start, rows[0], rows[1], rows[2], col3))
-        r = rows.get().astype(np.int64)
-        denom = np.float64(int(start[nb + 2].get())) - 1.0
-        screen_cpu.write_bounds(r[0], r[1], r[2], col3.get().astype(np.int64), layout.sizes, layout.row_sample, denom, out[0][k], out[1][k],
-                                out[2][k], out[3][k], 0, n)
+    cnt = cp.empty(buckets.IDS_MAX + 2, dtype=cp.uint32 if small else cp.uint64)
+    start = cp.empty(buckets.IDS_MAX + 3, dtype=cp.uint64)
+    start2 = cp.empty(buckets.IDS_MAX + 2, dtype=cp.uint64)
+    rows = cp.zeros((G, 3, n), dtype=cp.uint64)
+    col3 = cp.zeros((G, 3 * n), dtype=cp.uint64)
+    total = cp.zeros(G, dtype=cp.uint64)
+    valid = cp.zeros(G, dtype=cp.uint64)
+    flags = cp.zeros(G, dtype=cp.uint32)
+    ids = cp.empty(layout.total if small else 1, dtype=cp.uint16)
+    start32 = cp.empty(buckets.IDS_MAX + 3, dtype=cp.uint32)
+    bound_ids = mod.get_function("bound_ids")
+    bound_ids.preferred_shared_memory_carveout = 0
 
-    return {nm: np.ascontiguousarray(v.T) for nm, v in zip(names, out)}
+    def kargs(k):
+        if layout.lam is None:
+            return key_args(g, At_gpu[lig[k]], Bc_gpu[rec[k]], False, None, None, 1)
+        c1, c2 = key_parts(False, At[lig[k]], Bc[rec[k]])
+        return key_args(g, None, None, False, cp.asarray(c1), cp.asarray(c2), 1)
+
+    def screen(grids, global_count):
+        for batch, par, cb_gpu, cs_gpu, kas in table_batches(layout, g, lambda i: kargs(grids[i]), len(grids), threads):
+            for p, i in enumerate(batch):
+                k = grids[i]
+                lo, csh, mask, ncoarse, nb = (int(x) for x in par[p])
+                ka = kas[p]
+                bk = (np.uint64(lo), np.int64(csh), np.uint64(mask), np.int64(ncoarse), cb_gpu[p], cs_gpu[p], np.int64(nb))
+                cnt[:nb + 2].fill(0)
+                start[0] = 0
+                if small:
+                    if global_count:
+                        mod.get_function("count_ids32")((g.ntiles,), (TR,), ka + g.tiles() + bk + (cnt, ids))
+                    else:
+                        count_smem(g, ka, bk, cnt, ids, None, None, valid[k:k + 1])
+                    mod.get_function("scan_counts")((1,), (1024,), (cnt, np.int64(nb + 2), valid[k:k + 1], flags[k:k + 1], np.int32(0), start2,
+                                                                  start32, total[k:k + 1]))
+                    bound_ids((g.ntiles,), (TR,), (ids,) + g.tiles() + (start32, rows[k, 0], rows[k, 1], rows[k, 2], col3[k]))
+                    continue
+                else:
+                    mod.get_function("count_buckets")((g.ntiles,), (TR,), ka + g.tiles() + bk + (cnt,))
+                    cp.cumsum(cnt[:nb + 2], out=start[1:nb + 3])
+                    mod.get_function("bound_sums")((g.ntiles,), (TR,), ka + g.tiles() + bk + (start, rows[k, 0], rows[k, 1], rows[k, 2],
+                                                                                             col3[k]))
+                total[k] = start[nb + 2]
+
+    screen(list(range(G)), False)
+    if small:
+        bad = np.nonzero(flags.get())[0]
+        if len(bad):
+            STATS["recount"] += len(bad)
+            rows[bad] = 0
+            col3[bad] = 0
+            screen([int(k) for k in bad], True)
+    return dict(zip(names, finish(layout, "finish_bounds", (rows, col3, total, cp.asarray(layout.sizes), cp.asarray(layout.row_sample)), 4,
+                                  G, order)))
+
+
+def in_order(res, order):
+    """Cell x grid arrays (a tuple, or a dict of them) with their rows in the given order (None: as they are)"""
+    if order is None:
+        return res
+    if isinstance(res, dict):
+        return {k: v[order] for k, v in res.items()}
+    return tuple(v[order] for v in res)
+
+
+def finish(layout, kernel, args, nout, G, order):
+    """Divide the grids' integer sums on the GPU (finish_bounds / finish_scores: the CPU's divisions) into nout cell x grid arrays in the
+    given cell order (layout order by default), one copy back"""
+    n = layout.n
+    order = cp.asarray(np.arange(n) if order is None else np.asarray(order), dtype=cp.int64)
+    out = cp.empty((nout, n, G), dtype=cp.float64)
+    if G > 0:
+        module().get_function(kernel)((-(-(n * G) // 256),), (256,), args + (order, np.int64(G), np.int64(n), out))
+    res = out.get()
+    return [res[q] for q in range(nout)]

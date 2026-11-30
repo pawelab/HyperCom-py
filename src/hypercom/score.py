@@ -29,12 +29,25 @@ class GridLayout:
         self.n = int(self.sizes.sum())
         self.total = int((self.sizes ** 2).sum())
         self.sample_codes = sample_codes
-        self.blocks = None
+        self._blocks = None
+        self.gpu_blocks = None
         self.lam = None
         self.passes = None
         self.work = None
         self.order = None
         self.gpu = None
+
+    @property
+    def blocks(self):
+        """The within-sample blocks of F on the host; blocks made on the GPU (gpu_blocks) are copied here when a CPU kernel first needs
+        them"""
+        if self._blocks is None and self.gpu_blocks is not None:
+            self._blocks = self.gpu_blocks.get()
+        return self._blocks
+
+    @blocks.setter
+    def blocks(self, value):
+        self._blocks = value
 
 
 def sample_codes(samples):
@@ -84,7 +97,7 @@ def grid_cells(inf_mat, metadata):
     return layout
 
 
-def make_layout(inf_mat, metadata, threads=1, kern=None):
+def make_layout(inf_mat, metadata, threads=1, kern=None, backend="cpu"):
     """Lay out the cells of a grid kernel run with what the kernels read
 
     `make_layout` returns a GridLayout of the metadata's cells with their within-sample blocks of F (exact) or the tiles of -ln F
@@ -95,6 +108,7 @@ def make_layout(inf_mat, metadata, threads=1, kern=None):
         metadata: A dataframe from generate_metadata
         threads: An integer number of threads
         kern: A Kernel from kernel.choose_kernel, or None for the exact kernels
+        backend: A string, "cpu", "gpu" or "auto": memory mode's tiles are made on the GPU when the grids go there (gpu_for)
     Returns:
         A GridLayout
     """
@@ -102,11 +116,19 @@ def make_layout(inf_mat, metadata, threads=1, kern=None):
     if kern is not None and kern.type == "memory":
         from hypercom import f2
         if kern.lam is None:
-            kern.lam = f2.lambda_blocks(inf_mat, layout, threads)
+            if gpu_for(backend, layout) and gpu_builds(inf_mat, layout, "lambda"):
+                kern.lam = f2.lambda_blocks_gpu(inf_mat, layout)
+            else:
+                kern.lam = f2.lambda_blocks(inf_mat, layout, threads)
         layout.lam = kern.lam
         layout.passes = kern.passes
         return layout
 
+    from hypercom import influence
+    if isinstance(inf_mat, influence.Influence) and gpu_for(backend, layout) and gpu_builds(inf_mat, layout, "blocks"):
+        from hypercom import kernel_gpu
+        layout.gpu_blocks = kernel_gpu.blocks_gpu(inf_mat, layout)
+        return layout
     blocks = np.empty(layout.total, dtype=np.float64)
     for s, m in enumerate(layout.sizes):
         rows = layout.node_idx[layout.starts[s]:layout.starts[s] + m]
@@ -158,7 +180,7 @@ def check_genes(genes, nodes):
     return None
 
 
-def score_grids(inf_mat, layout, ligands, receptors, threads=1, backend="cpu"):
+def score_grids(inf_mat, layout, ligands, receptors, threads=1, backend="cpu", inputs=None):
     """Calculate sender and receiver scores of cell grids
 
     `score_grids` returns the sender and receiver scores of cells for ligand and receptor subunit pairs
@@ -178,13 +200,13 @@ def score_grids(inf_mat, layout, ligands, receptors, threads=1, backend="cpu"):
     Returns:
         A tuple of two float64 cell x pair arrays, sender and receiver, rows in metadata cell order
     """
-    A, B, lig, rec = grid_inputs(inf_mat, layout, ligands, receptors)
+    A, B, lig, rec = inputs if inputs is not None else grid_inputs(inf_mat, layout, ligands, receptors)
     if layout.lam is not None:
         from hypercom import f2
         sender, receiver = f2.score_grids_lambda(layout, A, B, lig, rec, threads, backend)
-    elif backend == "gpu":
+    elif gpu_for(backend, layout):
         from hypercom import kernel_gpu
-        sender, receiver = kernel_gpu.score_grids_gpu(layout, A, B, lig, rec, threads)
+        return kernel_gpu.score_grids_gpu(layout, A, B, lig, rec, threads, order=layout.order)
     else:
         sender, receiver = kernel_cpu.score_grids_cpu(layout, A, B, lig, rec, threads)
 
@@ -234,7 +256,7 @@ def score_hypercom(inf_mat, metadata, ligand=None, receptors=None, threads=None,
         threads: A number of threads, None for one per physical core
         memory_gb: A number of gigabytes the run may use, None for 90% of the computer's memory
         verbose: A boolean of whether to print the memory the scoring needs
-        backend: A string, "auto" (GPU when CuPy finds one), "cpu" or "gpu"
+        backend: A string, "auto" (the GPU when CuPy finds one, for grids of at least 2^20 entries; the CPU below), "cpu" or "gpu"
     Returns:
         A dataframe with one row per cell, sorted by hypercom (highest first), with columns cell, sender, receiver, dif
         (receiver - sender), avg (their mean), max (the larger) and hypercom (the sign of dif times the percent rank of its size
@@ -254,7 +276,7 @@ def score_hypercom(inf_mat, metadata, ligand=None, receptors=None, threads=None,
     if receptors is not None and len(receptors) == 0:
         raise ValueError("receptors must name at least one gene")
     kern = kernel.choose_kernel(inf_mat, metadata, memory_gb, verbose)
-    layout = make_layout(inf_mat, metadata, threads, kern)
+    layout = make_layout(inf_mat, metadata, threads, kern, backend)
     if ligand is None:
         sender, receiver = score_grids(inf_mat, layout, [None], [None], threads, backend)
     else:
@@ -275,7 +297,36 @@ def score_hypercom(inf_mat, metadata, ligand=None, receptors=None, threads=None,
     return sr
 
 
+GPU_MIN_ENTRIES = 1 << 20
+
+
+def gpu_for(backend, layout):
+    """Whether a layout's grids go to the GPU: always with backend "gpu"; with "auto" (a GPU found) when they have at least
+    GPU_MIN_ENTRIES within-sample entries, below which the CPU core is faster (a GPU grid costs ~1.5 ms of launches and waits, a CPU
+    grid ~2.3 ns per entry on 16 threads)"""
+    return backend == "gpu" or (backend == "auto" and layout.total >= GPU_MIN_ENTRIES)
+
+
+def gpu_builds(inf_mat, layout, what):
+    """Whether the GPU makes the layout's blocks of F (what "blocks") or memory mode's tiles ("lambda") from the factors: when the
+    card holds them with the factors and the kernels' least working memory (else they are made on the host, as for the CPU)"""
+    from hypercom import kernel_gpu
+    from hypercom import influence
+    if not isinstance(inf_mat, influence.Influence):
+        return False
+    factors = (len(inf_mat.hp) - 1) * len(inf_mat.nodes) * 8 * 2 + len(inf_mat.hi) * 20
+    if what == "blocks":
+        need = layout.total * (8 + kernel_gpu.SEARCH_BYTES) + factors
+    else:
+        if int(layout.sizes.max(initial=0)) > 65535:
+            return False
+        need = layout.total * 8 + factors
+    return need + (256 << 20) <= kernel_gpu.gpu_budget()
+
+
 def choose_backend(backend):
+    """The backend of a run: "cpu", "gpu", or "auto" when a GPU is found for backend "auto" (each layout's grids then go to the GPU or
+    the CPU by their size, gpu_for)"""
     if backend not in ("auto", "cpu", "gpu"):
         raise ValueError("backend must be \"auto\", \"cpu\" or \"gpu\"")
     if backend == "cpu":
@@ -288,4 +339,6 @@ def choose_backend(backend):
     if backend == "gpu" and not available:
         raise RuntimeError("backend=\"gpu\" needs CuPy and a CUDA GPU (pip install hypercom[gpu])")
 
-    return "gpu" if available else "cpu"
+    if backend == "gpu":
+        return "gpu"
+    return "auto" if available else "cpu"

@@ -123,11 +123,10 @@ struct ScreenBuckets {
   size_t ncoarse = 0, nb = 0;           // buckets 1..nb; 0 below the sampled range, nb + 1 above
   std::vector<Coarse> cell;
   inline size_t locate(uint64_t k) const {
-    if(k < lo) return 0;
-    const uint64_t x = k - lo, c = x >> cshift;
-    if(c >= ncoarse) return nb + 1;
-    const Coarse &e = cell[c];
-    return e.base + ((x & mask) >> e.shift);
+    return (size_t) hc::bucket_of(k, lo, cshift, mask, ncoarse, nb, [this](hc::u64 c, hc::u64 &base, hc::u64 &shift){
+      base = cell[c].base;
+      shift = cell[c].shift;
+    });
   }
 };
 

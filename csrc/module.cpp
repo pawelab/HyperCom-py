@@ -13,6 +13,10 @@
 #include <exception>
 #include <stdexcept>
 #include <string>
+#include <algorithm>
+#include <atomic>
+#include <thread>
+#include <vector>
 #include "core/platform.h"
 #include "core/threads.h"
 #include "kernels.h"
@@ -108,6 +112,40 @@ nb::tuple make_buckets_py(const Vec<uint64_t> &keys, Out1<uint64_t> cell_base, O
   }
   const BucketTable t = make_buckets(keys.data(), keys.shape(0), cell_base.data(), cell_shift.data());
   return nb::make_tuple(t.lo, t.cshift, t.mask, t.ncoarse, t.nb);
+}
+
+// The bucket tables of many grids at once (GPU screening): row g of keys holds grid g's n sampled keys; its table goes to row g of
+// cell_base / cell_shift and (lo, cshift, mask, ncoarse, nb) to row g of params. Without the GIL, on up to `threads` threads
+using Mat64 = nb::ndarray<const uint64_t, nb::ndim<2>, nb::c_contig, nb::device::cpu>;
+using Out64 = nb::ndarray<uint64_t, nb::ndim<2>, nb::c_contig, nb::device::cpu>;
+
+void make_buckets_batch_py(const Mat64 &keys, size_t n, Out64 cell_base, Out64 cell_shift, Out64 params, int threads){
+  const size_t G = keys.shape(0), cells = coarse_cells();
+  if(n > keys.shape(1) || cell_base.shape(0) < G || cell_shift.shape(0) < G || params.shape(0) < G || cell_base.shape(1) < cells ||
+     cell_shift.shape(1) < cells || params.shape(1) < 5){
+    throw std::invalid_argument("make_buckets_batch: arrays too small");
+  }
+  const uint64_t *k = keys.data();
+  uint64_t *cb = cell_base.data(), *cs = cell_shift.data(), *pr = params.data();
+  const size_t kst = keys.shape(1), cbst = cell_base.shape(1), csst = cell_shift.shape(1), prst = params.shape(1);
+  nb::gil_scoped_release nogil;
+  std::atomic<size_t> next{0};
+  auto work = [&](){
+    for(size_t g = next++; g < G; g = next++){
+      const BucketTable t = make_buckets(k + g * kst, n, cb + g * cbst, cs + g * csst);
+      uint64_t *p = pr + g * prst;
+      p[0] = t.lo;
+      p[1] = (uint64_t) t.cshift;
+      p[2] = t.mask;
+      p[3] = (uint64_t) t.ncoarse;
+      p[4] = (uint64_t) t.nb;
+    }
+  };
+  const int T = (int) std::max<size_t>(1, std::min<size_t>(G, (size_t) std::max(1, threads)));
+  std::vector<std::thread> pool;
+  for(int i = 1; i < T; ++i) pool.emplace_back(work);
+  work();
+  for(auto &th : pool) th.join();
 }
 
 void fixlog52_py(const Vec<double> &x, Out1<int64_t> out){
@@ -256,6 +294,8 @@ NB_MODULE(_core, m){
   m.def("screen_release", &screen_release, "Free the bucket ids screening kept");
   m.def("make_buckets", &make_buckets_py, "keys"_a.noconvert(), "cell_base"_a.noconvert(), "cell_shift"_a.noconvert(),
         "R's screening bucket table from sampled keys (0 = not sampled): (lo, cshift, mask, ncoarse, nb)");
+  m.def("make_buckets_batch", &make_buckets_batch_py, "keys"_a.noconvert(), "n"_a, "cell_base"_a.noconvert(), "cell_shift"_a.noconvert(),
+        "params"_a.noconvert(), "threads"_a, "The bucket tables of many grids' sampled keys (rows), without the GIL");
   m.def("fixlog52", &fixlog52_py, "x"_a.noconvert(), "out"_a.noconvert(), "2^52 ln(x), rounded, from integers alone, into out (int64)");
   m.def("r_mean", &r_mean, "x"_a.noconvert(), "The mean of a float64 array as R's mean() gives it");
   m.def("woodbury_delta_c", &woodbury_delta_c_py, "hp"_a.noconvert(), "hi"_a.noconvert(), "hx"_a.noconvert(), "n"_a,

@@ -98,7 +98,7 @@ def run(lrdb: pd.DataFrame, counts, metadata: pd.DataFrame | None = None, *, sam
         prioritize: Whether to rank the pairs; False stops after generate_metadata, with everything score_hypercom needs
         verbose: Whether to print progress
         outdir: The output directory, or None to write no files
-        backend: "auto" (GPU when CuPy finds one), "cpu" or "gpu"
+        backend: "auto" (the GPU when CuPy finds one, for grids of at least 2^20 entries; the CPU below), "cpu" or "gpu"
         layer: The AnnData layer of counts to read, None for X
     Returns:
         A HyperComResult; with outdir the same results are written there: 0.counts.h5ad, 1.lrs.csv, 2.hyperedges.csv, 3.adj.npz,

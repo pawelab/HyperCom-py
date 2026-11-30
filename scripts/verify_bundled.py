@@ -7,6 +7,11 @@ memory mode), p and p_adj (with R's background pairs) and the order of the pairs
 the last bit where R's exp (its C runtime's) is not correctly rounded (max relative 4.5e-16). The port's own seeded draws (seeds
 1-5) must agree with R's seed 1 like R's seeds 2-6 do (two-sided Mann-Whitney p >= 0.05 on the mean |p| difference and the share
 of p_adj < 0.05 calls that differ; R seeds from code/export_py_seed_spread.R).
+
+The influence matrix is the one step whose last bits depend on the computer (LAPACK's inverse; tests/conftest.py). On the reference
+computer (HYPERCOM_REFERENCE_MACHINE=1, the desktop) it must equal R's to the bit and the later steps start from the port's own;
+elsewhere it must be within conftest.INFMAT_RTOL and the later steps start from R 0.3.2's woodbury factors (factors_* in the
+reference directory, code/export_py_factors032.R ... full), so every other check stays exact on any computer.
 """
 import os
 import sys
@@ -80,14 +85,21 @@ def verify(ref, threads, backend):
     check(rows, "1 lrs differ from R (cells)", differ_text(res.lrs, lrs), 0, s)
     F, nodes, _ = conftest.read_dense(os.path.join(ref, "infMat"))
     check(rows, "3 nodes differ", int(np.sum(res.inf_mat.nodes != nodes)), 0)
-    check(rows, "4 influence matrix entries differ", differ(res.inf_mat.to_dense(), F), 0)
+    if conftest.REFERENCE_MACHINE:
+        check(rows, "4 influence matrix entries differ", differ(res.inf_mat.to_dense(), F), 0)
+        inf_mat = res.inf_mat
+    else:
+        check(rows, "4 influence matrix max rel (not the reference computer)", conftest.max_rel(res.inf_mat.to_dense(), F),
+              conftest.INFMAT_RTOL)
+        inf_mat = conftest.r_factors(res.adj, ref)
+        check(rows, "4 R's factors' influence matrix entries differ", differ(inf_mat.to_dense(), F), 0)
     md = read("metadata.csv")
     check(rows, "5 metadata cells differ", differ_text(res.metadata, md), 0)
 
     pairs = {"network": (None, None), "Thbs1_Sdc4": ("Thbs1", ["Sdc4"]), "Tgfb1_Tgfbr1_Tgfbr2": ("Tgfb1", ["Tgfbr1", "Tgfbr2"])}
     for mode, mem in [("exact", None), ("memory", memory_gb)]:
         for name, (lig, rec) in pairs.items():
-            got, s = timed(hypercom.score_hypercom, res.inf_mat, res.metadata, lig, rec, threads=threads, memory_gb=mem, backend=backend)
+            got, s = timed(hypercom.score_hypercom, inf_mat, res.metadata, lig, rec, threads=threads, memory_gb=mem, backend=backend)
             want = read(("memory_" if mem else "") + f"scores_{name}.csv")
             bad = int(np.sum(got["cell"].to_numpy() != want["cell"].to_numpy()))
             bad += sum(differ(got[c], want[c]) for c in ["sender", "receiver", "hypercom"])
@@ -101,7 +113,7 @@ def verify(ref, threads, backend):
             ("6 p-values, memory mode, exact_priority", "sig_memory_exact",
              {"significance": True, "background": background, "memory_gb": memory_gb, "exact_priority": True})]
     for label, prefix, kwargs in runs:
-        priority, s = timed(hypercom.prioritize_lr, res.lrs, res.adj, res.inf_mat, res.metadata, weights=[1, 0.5], outdir=None,
+        priority, s = timed(hypercom.prioritize_lr, res.lrs, res.adj, inf_mat, res.metadata, weights=[1, 0.5], outdir=None,
                             threads=threads, backend=backend, verbose=False, **kwargs)
         for w in [1, 0.5]:
             compare_priority(rows, f"{label} w={w:g}", priority[w], read(f"{prefix}.{w:g}.csv"), s if w == 1 else np.nan)
@@ -118,7 +130,7 @@ def verify(ref, threads, backend):
         t0 = time.perf_counter()
         own = []
         for seed in range(1, 6):
-            g = hypercom.prioritize_lr(res.lrs, res.adj, res.inf_mat, res.metadata, significance=True, seed=seed, outdir=None, threads=threads,
+            g = hypercom.prioritize_lr(res.lrs, res.adj, inf_mat, res.metadata, significance=True, seed=seed, outdir=None, threads=threads,
                                        backend=backend, verbose=False)[1].set_index("interaction").loc[base.index]
             own.append(seed_agreement(g["p"], g["p_adj"], base["p"], base["p.adj"]))
         own = pd.DataFrame(own, columns=["mean_abs", "calls"])

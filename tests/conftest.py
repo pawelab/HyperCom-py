@@ -107,11 +107,11 @@ def fixture_inputs():
     return counts, metadata.loc[counts.obs_names], lrdb
 
 
-def r_factors(adj):
-    """R 0.3.2's influence matrix of the fixture as an Influence of its woodbury factors"""
+def r_factors(adj, fixture=FIXTURE032):
+    """R 0.3.2's influence matrix of a fixture (default fixture032) as an Influence of its woodbury factors"""
     from hypercom import influence
-    f = lambda name, dtype: np.fromfile(os.path.join(FIXTURE032, "factors_" + name), dtype=dtype)
-    nodes = read_names(os.path.join(FIXTURE032, "factors_nodes.txt"))
+    f = lambda name, dtype: np.fromfile(os.path.join(fixture, "factors_" + name), dtype=dtype)
+    nodes = read_names(os.path.join(fixture, "factors_nodes.txt"))
     assert list(nodes) == list(adj.nodes)
     hp, hi, hx = f("H_p.i32", "<i4"), f("H_i.i32", "<i4"), f("H_x.f64", "<f8")
     N, E = len(nodes), len(hp) - 1

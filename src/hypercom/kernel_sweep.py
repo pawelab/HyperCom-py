@@ -137,7 +137,11 @@ class Store:
         f = kernel_gpu.gpu_factors(inf_mat)
         keep = os.environ.get("HYPERCOM_GPU_SWEEP_HOST", "") != "1"
         self.resident = keep and self.nbytes + RESERVE + max_chunk(self.chunks) * itemsize * 4 <= kernel_gpu.gpu_budget()
-        self.data = cp.empty(size, dtype=dtype) if self.resident else cupyx.empty_pinned(size, dtype=dtype)
+        self.pinned = False
+        if self.resident:
+            self.data = cp.empty(size, dtype=dtype)
+        else:
+            self.data, self.pinned = host_array(size, dtype)
         self.max_size = max(ch.size for ch in self.chunks)
         for ch in self.chunks:
             ch.r0_gpu = cp.asarray(ch.r0)
@@ -294,6 +298,21 @@ class Store:
             done[b] = cur.record()
             if k + nbuf < n:
                 issue(k + nbuf)
+
+
+def host_array(size, dtype):
+    """The store's host memory: pinned (copied to the GPU at full speed while it works), or, when the system cannot pin that much
+    (or HYPERCOM_GPU_PAGEABLE=1), ordinary memory with a message (copies about a third as fast); and whether it is pinned"""
+    import cupyx
+    if os.environ.get("HYPERCOM_GPU_PAGEABLE", "") != "1":
+        try:
+            return cupyx.empty_pinned(size, dtype=dtype), True
+        except (cp.cuda.runtime.CUDARuntimeError, MemoryError, OSError):
+            pass
+    print(f"  could not pin {size * np.dtype(dtype).itemsize / 2**30:.1f} GiB of host memory for the GPU: using ordinary memory "
+          "(slower copies)", flush=True)
+
+    return np.empty(size, dtype=dtype), False
 
 
 def max_chunk(chunks):

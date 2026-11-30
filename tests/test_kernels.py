@@ -353,7 +353,7 @@ def test_gpu_build_falls_back(fixture_steps, memory_gb, monkeypatch):
 
 @needs_gpu
 @pytest.mark.parametrize("pass_method", ["fine4", "brank", "fine3", "fine", "pool"])
-@pytest.mark.parametrize("host, chunk, pool", [("0", 0, 0), ("1", 0, 0), ("1", 1 << 16, 1 << 14)])
+@pytest.mark.parametrize("host, chunk, pool", [("0", 0, 0), ("1", 0, 0), ("1p", 0, 0), ("1", 1 << 16, 1 << 14)])
 def test_gpu_sweep_vs_cpu(fixture_steps, memory_gb, monkeypatch, pass_method, host, chunk, pool):
     """The sweep kernels (kernel_sweep: chunks on the GPU or in host memory, small chunks, a small pool so grids take several
     ranking passes) give the CPU's scores and screening bounds bit for bit, exact and memory mode"""
@@ -367,7 +367,8 @@ def test_gpu_sweep_vs_cpu(fixture_steps, memory_gb, monkeypatch, pass_method, ho
         want = score.score_grids(inf_mat, lay_cpu, ligs + [None], recs + [None], 2, "cpu")
         want_b = screen.screen_grids(inf_mat, lay_cpu, ligs, recs, 2, "cpu")
         monkeypatch.setenv("HYPERCOM_GPU_SWEEP", "1")
-        monkeypatch.setenv("HYPERCOM_GPU_SWEEP_HOST", host)
+        monkeypatch.setenv("HYPERCOM_GPU_SWEEP_HOST", host[0])
+        monkeypatch.setenv("HYPERCOM_GPU_PAGEABLE", "1" if host == "1p" else "")
         monkeypatch.setenv("HYPERCOM_GPU_PASS", pass_method)
         for name, v in (("HYPERCOM_GPU_CHUNK", chunk), ("HYPERCOM_GPU_POOL", pool)):
             if v:
@@ -377,7 +378,7 @@ def test_gpu_sweep_vs_cpu(fixture_steps, memory_gb, monkeypatch, pass_method, ho
         lay = score.make_layout(inf_mat, meta, 2, kernel.choose_kernel(inf_mat, meta, mem), "gpu")
         got = score.score_grids(inf_mat, lay, ligs + [None], recs + [None], 2, "gpu")
         got_b = screen.screen_grids(inf_mat, lay, ligs, recs, 2, "gpu")
-        assert lay.sweep is not None and lay.sweep.resident == (host == "0")
+        assert lay.sweep is not None and lay.sweep.resident == (host == "0") and lay.sweep.pinned == (host == "1")
         assert np.array_equal(want[0], got[0], equal_nan=True) and np.array_equal(want[1], got[1], equal_nan=True)
         assert all(np.array_equal(want_b[k], got_b[k], equal_nan=True) for k in want_b)
 

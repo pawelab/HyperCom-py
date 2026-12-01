@@ -163,13 +163,10 @@ def kernel_type(K, memory_gb=None, factored=True):
         return "memory"
 
     least = need["memory"] if factored else need["exact"]
-    digits = 3
-    while digits < 6 and format_gb(least, digits) == format_gb(budget, digits):
-        digits += 1
-    available = (f" but {format_gb(budget, digits)} is available" if format_gb(least, digits) != format_gb(budget, digits)
-                 else f", slightly more than the {format_gb(budget, digits)} available")
-    raise MemoryError(f"scoring needs about {format_gb(need['exact'], digits)} of memory"
-                      + (f" ({format_gb(need['memory'], digits)} in memory mode)" if factored else "")
+    available = (f" but {format_gb(budget)} is available" if format_gb(least) != format_gb(budget)
+                 else ", slightly more than is available")
+    raise MemoryError(f"scoring needs about {format_gb(need['exact'])} of memory"
+                      + (f" ({format_gb(need['memory'])} in memory mode)" if factored else "")
                       + available
                       + (": memory mode needs an influence matrix factored by method \"woodbury\" (data with no more cells than "
                          "interactions of two or more genes get a full matrix)" if not factored else "")

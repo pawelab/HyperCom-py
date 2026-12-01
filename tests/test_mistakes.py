@@ -194,13 +194,13 @@ def test_warnings_point_at_the_call(fixture_inputs):
 def test_memory_message_numbers_differ():
     from hypercom import kernel
     K = 1e8
-    for memory_gb, words in [(0.5, " but 0.5 GB is available"), (kernel.kernel_memory(K)["memory"] / 1e9 * (1 - 1e-9), "slightly more")]:
+    for memory_gb, words in [(0.5, " but 0.5 GB is available"), (kernel.kernel_memory(K)["memory"] / 1e9 * (1 - 1e-9), "slightly more than is available")]:
         with pytest.raises(MemoryError) as err:
             kernel.kernel_type(K, memory_gb)
         text = str(err.value)
         assert words in text and "give more with the memory_gb argument" in text
         numbers = re.findall(r"([0-9.,]+) GB", text)
-        assert len(numbers) == 3 and (numbers[1] != numbers[2] or "slightly more" in text)
+        assert len(set(numbers)) == len(numbers)
 
 
 def test_readme_quick_start(tmp_path, monkeypatch):

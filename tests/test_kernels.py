@@ -434,3 +434,23 @@ def test_screen_team_sizes(monkeypatch):
         monkeypatch.setattr(screen_cpu, "id_budget", lambda entries, tiles: 1.0)
         together = screen_cpu.screen_blocks(layout, A, B, lig, rec, threads=3)
         assert all(np.array_equal(apart[k], together[k], equal_nan=True) for k in apart)
+
+
+def test_screen_kept_ids_from_threads():
+    """Screening with kept bucket ids from two Python threads at once, and releasing them from a third, gives the bounds of one call"""
+    from concurrent.futures import ThreadPoolExecutor
+    layout, A, B = crafted_layout(15, [300, 2, 150], CHOICES)
+    lig = np.array([0, 1])
+    rec = np.array([1, 0])
+    want = screen_cpu.screen_blocks(layout, A, B, lig, rec, threads=2)
+
+    def screen(k):
+        if k % 3 == 2:
+            screen_cpu.release()
+            return None
+        return screen_cpu.screen_blocks(layout, A, B, lig, rec, threads=2, keep_ids=True)
+    with ThreadPoolExecutor(3) as pool:
+        got = [x for x in pool.map(screen, range(24)) if x is not None]
+    screen_cpu.release()
+    for sb in got:
+        assert all(np.array_equal(want[k], sb[k], equal_nan=True) for k in want)

@@ -116,19 +116,6 @@ def test_screen_bounds_hold(keep_ids):
             assert np.all(lo[ok] <= x[ok] * (1 + 1e-15)) and np.all(x[ok] <= hi[ok] * (1 + 1e-15))
 
 
-def test_thread_invariance():
-    layout, A, B = crafted_layout(3, [300, 1, 180, 90], CHOICES)
-    lig = np.array([0, 1, -1])
-    rec = np.array([1, 0, -1])
-    one = kernel_cpu.score_grids_cpu(layout, A, B, lig, rec, threads=1)
-    sb1 = screen_cpu.screen_blocks(layout, A, B, lig[:2], rec[:2], threads=1)
-    for threads in [2, 4]:
-        many = kernel_cpu.score_grids_cpu(layout, A, B, lig, rec, threads=threads)
-        assert np.array_equal(one[0], many[0], equal_nan=True) and np.array_equal(one[1], many[1], equal_nan=True)
-        sb = screen_cpu.screen_blocks(layout, A, B, lig[:2], rec[:2], threads=threads)
-        assert all(np.array_equal(sb1[k], sb[k], equal_nan=True) for k in sb)
-
-
 def test_fixlog52_vs_high_precision():
     rng = np.random.default_rng(7)
     xs = np.concatenate([np.exp(rng.uniform(-700, 700, 2000)), rng.random(2000), [5e-324, 2.2e-308, 1.0, 2.0, 1.7976931348623157e308]])
@@ -196,15 +183,19 @@ def test_bucket_table_limits():
 
 @pytest.mark.parametrize("threads", [1, 3, 8])
 def test_threads_and_passes_heavy_ties(threads):
-    """The same scores at any threads and passes on grids with heavy ties (buckets above 2^12 entries), Inf, NaN, 0, tiny and huge
-    values, and a sample of one cell"""
-    layout, A, B = crafted_layout(11, [420, 1, 260, 37], CHOICES[:5])
-    lig = np.array([0, 1, -1])
-    rec = np.array([1, 0, -1])
-    want = kernel_cpu.score_grids_cpu(layout, A, B, lig, rec, 1)
-    for passes in [1, 3]:
-        got = kernel_cpu.score_grids_cpu(layout, A, B, lig, rec, threads, passes)
-        assert all(np.array_equal(x, y, equal_nan=True) for x, y in zip(want, got, strict=True))
+    """The same scores and screening bounds at any threads and passes on grids with heavy ties (buckets above 2^12 entries), Inf,
+    NaN, 0, tiny and huge values, and a sample of one cell"""
+    for choices in (CHOICES[:5], CHOICES):
+        layout, A, B = crafted_layout(11, [420, 1, 260, 37], choices)
+        lig = np.array([0, 1, -1])
+        rec = np.array([1, 0, -1])
+        want = kernel_cpu.score_grids_cpu(layout, A, B, lig, rec, 1)
+        for passes in [1, 3]:
+            got = kernel_cpu.score_grids_cpu(layout, A, B, lig, rec, threads, passes)
+            assert all(np.array_equal(x, y, equal_nan=True) for x, y in zip(want, got, strict=True))
+        want_b = screen_cpu.screen_blocks(layout, A, B, lig[:2], rec[:2], threads=1)
+        got_b = screen_cpu.screen_blocks(layout, A, B, lig[:2], rec[:2], threads=threads)
+        assert all(np.array_equal(want_b[k], got_b[k], equal_nan=True) for k in want_b)
 
 
 needs_gpu = pytest.mark.skipif(not kernel_gpu.gpu_available(), reason="no GPU")

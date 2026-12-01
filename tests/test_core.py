@@ -1,7 +1,7 @@
 """The shared C++ core (hypercom._core) on R HyperCom 0.3.2's kernel fixtures, bit for bit, and its vendored headers against CORE_REF
 
-The fixtures are hypercom-core's (tests/make_fixtures.R): synth is in that repo's git, bundled and big are made locally; a case
-that is missing is skipped. HYPERCOM_CORE points at the hypercom-core clone (default: ../hypercom-core beside this repo).
+The fixtures are hypercom-core's (tests/make_fixtures.R): synth is copied into tests/data/core; bundled and big are made locally in a
+hypercom-core clone. HYPERCOM_CORE points at such a clone to read its fixtures instead; a case that is missing is skipped.
 """
 import hashlib
 import os
@@ -14,8 +14,8 @@ from hypercom import _core
 from hypercom import screen_cpu
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-CORE = pathlib.Path(os.environ.get("HYPERCOM_CORE", ROOT.parent / "hypercom-core"))
-FIXTURES = CORE / "tests" / "fixtures"
+CORE = os.environ.get("HYPERCOM_CORE")
+FIXTURES = pathlib.Path(CORE) / "tests" / "fixtures" if CORE else ROOT / "tests" / "data" / "core"
 NAMES = screen_cpu.NAMES
 
 

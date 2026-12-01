@@ -28,22 +28,18 @@ def want_priority(prefix, weight):
 
 
 @pytest.mark.parametrize("name", NAMES)
-@pytest.mark.parametrize("mode", ["exact", "memory"])
+@pytest.mark.parametrize("mode", ["exact", "memory", "dense"])
 def test_scores(fixture_steps, memory_gb, name, mode):
+    """Scores from R's woodbury factors (exact, memory mode) and from R's dense influence matrix (DenseInfluence)"""
     ligand, receptors = pair_of(name)
-    got = hypercom.score_hypercom(fixture_steps["inf_mat"], fixture_steps["metadata"], ligand, receptors, threads=2, backend="cpu",
+    inf_mat = fixture_steps["inf_mat"]
+    if mode == "dense":
+        F, rows, _ = read_dense(os.path.join(FIXTURE032, "infMat"))
+        inf_mat = hypercom.DenseInfluence(F, rows)
+    got = hypercom.score_hypercom(inf_mat, fixture_steps["metadata"], ligand, receptors, threads=2, backend="cpu",
                                   memory_gb=memory_gb if mode == "memory" else None)
     prefix = "memory_scores_" if mode == "memory" else "scores_"
     assert_same_scores(got, read_table(os.path.join(FIXTURE032, prefix + name + ".csv")))
-
-
-def test_scores_on_r_inf_mat(fixture_steps):
-    F, rows, _ = read_dense(os.path.join(FIXTURE032, "infMat"))
-    for name in NAMES:
-        ligand, receptors = pair_of(name)
-        got = hypercom.score_hypercom(hypercom.DenseInfluence(F, rows), fixture_steps["metadata"], ligand, receptors, threads=2,
-                                      backend="cpu")
-        assert_same_scores(got, read_table(os.path.join(FIXTURE032, "scores_" + name + ".csv")))
 
 
 @pytest.mark.parametrize("mode", ["exact", "memory"])

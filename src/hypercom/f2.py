@@ -9,8 +9,8 @@ diagonal is skipped. Scores are within ~1e-11 of the exact kernel's, and equal t
 
 Ranking and screening: the R package's kernels from the shared C++ core (hypercom._core; src/core/score.h, screen.h) on these keys,
 in ranges of buckets one after the other, each entry's bucket recomputed at each pass (the same integer rank sums at any number of
-passes): always kernel.MEMORY_PASSES (3), as R (fewer passes were no faster at 100k cells and took far more memory). Memory: the tiles (3 B per within-sample cell pair) plus 6-byte key slots for a passes-th of the pairs (one pass:
-every pair and its 2-byte bucket id).
+passes): always kernel.MEMORY_PASSES (3), as R. Memory: the tiles (3 B per within-sample cell pair) plus 6-byte key slots for a
+passes-th of the pairs.
 """
 import numpy as np
 import scipy.sparse

@@ -1,5 +1,7 @@
 """Shared helpers: counts input, thread counts, node lookup"""
+import math
 import os
+import sys
 import warnings
 
 import numpy as np
@@ -8,31 +10,68 @@ import psutil
 import scipy.sparse
 
 
-def read_counts(counts, layer=None):
+PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
+ISSUES = "https://github.com/pawelab/HyperCom-py/issues"
+
+
+def warn(message):
+    """Warn (UserWarning) at the user's call: the first caller outside the hypercom package"""
+    frame = sys._getframe(1)
+    level = 2
+    while frame is not None and os.path.abspath(frame.f_code.co_filename).startswith(PACKAGE_DIR):
+        frame = frame.f_back
+        level += 1
+    warnings.warn(message, UserWarning, stacklevel=level)
+
+
+def internal_error(what):
+    """A RuntimeError for a state the code should never reach"""
+    return RuntimeError(f"internal error ({what}); please report it at {ISSUES}")
+
+
+def read_counts(counts, layer=None, genes=None):
     """Read a counts table into a sparse matrix with cell and gene names
 
     `read_counts` returns the counts as a cell x gene CSR matrix and the cell and gene names
 
     This function takes counts as an AnnData (cells x genes, X or a layer) or a dataframe with row names being cells and column
-    names being genes, and returns a CSR matrix with sorted indices and no stored zeros.
+    names being genes, and returns a CSR matrix with sorted indices and no stored zeros. Of an AnnData backed by its file
+    (read_h5ad(..., backed="r")) only the columns of genes are read into memory.
 
     Args:
         counts: An AnnData or a dataframe with row names being cells and column names being genes
         layer: A string naming the AnnData layer to read, None for X
+        genes: A list of the gene names needed (the others may be left out), or None for all
     Returns:
         A tuple of the CSR matrix (float64), an array of cell names and an array of gene names
     """
     if isinstance(counts, pd.DataFrame):
-        X = scipy.sparse.csr_matrix(counts.to_numpy(dtype=np.float64))
+        if layer is not None:
+            raise ValueError("layer is for AnnData counts; counts is a dataframe: give layer=None")
+        try:
+            M = counts.to_numpy(dtype=np.float64, na_value=np.nan)
+        except (ValueError, TypeError):
+            text = [str(c) for c in counts.columns if pd.to_numeric(counts[c], errors="coerce").isna().sum() > counts[c].isna().sum()]
+            raise ValueError("counts must hold numbers only, with cell names as row names and gene names as column names; columns with "
+                             "text: " + ", ".join(text[:10]) + ". Move a cell name column to the row names (e.g. counts.set_index(\"cell\")) "
+                             "and drop other text columns") from None
+        X = scipy.sparse.csr_matrix(M)
         cells = np.asarray(counts.index.astype(str))
         genes = np.asarray(counts.columns.astype(str))
     elif hasattr(counts, "obs_names") and hasattr(counts, "var_names"):
+        if layer is not None and layer not in counts.layers:
+            raise ValueError(f"layer \"{layer}\" is not a layer of counts; its layers: " + (", ".join(map(str, counts.layers.keys())) or "none")
+                             + " (layer=None reads X)")
+        if getattr(counts, "isbacked", False):
+            keep = np.flatnonzero(counts.var_names.isin(list(genes))) if genes is not None else np.arange(counts.n_vars)
+            counts = counts[:, keep].to_memory()
         M = counts.X if layer is None else counts.layers[layer]
         X = scipy.sparse.csr_matrix(M, dtype=np.float64)
         cells = np.asarray(counts.obs_names.astype(str))
         genes = np.asarray(counts.var_names.astype(str))
     else:
-        raise TypeError("counts must be an AnnData or a dataframe with cells as rows and genes as columns")
+        raise TypeError("counts must be an AnnData or a pandas DataFrame with cells as rows and genes as columns, not a "
+                        + type(counts).__name__)
     X.eliminate_zeros()
     X.sort_indices()
 
@@ -63,16 +102,21 @@ def get_threads(threads=None):
     """
     available = available_cores()
     if threads is not None:
-        if isinstance(threads, bool) or not isinstance(threads, (int, float, np.integer, np.floating)) or np.isnan(threads):
-            raise ValueError("threads must be one number")
-        if threads < 1:
-            raise ValueError("threads must be at least 1")
+        if not is_whole(threads) or threads < 1:
+            raise ValueError(f"threads must be one whole number of at least 1 (e.g. threads=4), or None for one per physical core; got "
+                             f"{threads!r}")
         if int(threads) > available:
-            warnings.warn(f"threads={threads} is more than the {available} available cores: using {available}")
+            warn(f"threads={threads} is more than the {available} available cores: using {available}")
         return int(min(int(threads), available))
     physical = psutil.cpu_count(logical=False)
 
     return int(min(available, physical)) if physical else int(available)
+
+
+def is_whole(x):
+    """Whether x is one finite whole number (not a boolean)"""
+    return (isinstance(x, (int, float, np.integer, np.floating)) and not isinstance(x, (bool, np.bool_)) and bool(np.isfinite(x))
+            and float(x) == math.floor(x))
 
 
 def check_flag(x, name):
@@ -85,12 +129,51 @@ def check_flag(x, name):
 def check_outdir(outdir):
     if outdir is None:
         return None
-    if not isinstance(outdir, (str, os.PathLike)):
-        raise ValueError("outdir must be one string naming the output directory, or None to write no files")
+    if not isinstance(outdir, (str, os.PathLike)) or os.fspath(outdir).strip() == "":
+        raise ValueError("outdir must be one string naming the output directory (e.g. outdir=\"HyperCom\"), or None to write no files")
     if os.path.exists(outdir) and not os.path.isdir(outdir):
         raise ValueError(f"outdir names a file, not a directory: {outdir}")
 
     return None
+
+
+def r_number(x):
+    """Write a number as R's as.character() does
+
+    `r_number` returns a number as text with 15 significant digits and no trailing zeros, in fixed or scientific notation, whichever
+    is shorter (fixed when as short): 1 "1", 0.5 "0.5", 1e5 "1e+05", 123456 "123456", 2.5e-5 "2.5e-05"
+
+    Args:
+        x: A number
+    Returns:
+        A string
+    """
+    x = float(x)
+    if x == 0:
+        return "0"
+    if not math.isfinite(x):
+        return "NaN" if math.isnan(x) else ("Inf" if x > 0 else "-Inf")
+    mantissa, exponent = f"{x:.14e}".split("e")
+    e = int(exponent)
+    digits = mantissa.lstrip("-").replace(".", "").rstrip("0")
+    neg = int(x < 0)
+    sci_width = neg + len(digits) + (len(digits) > 1) + (4 if abs(e) < 100 else 5)
+    decimals = max(0, len(digits) - e - 1)
+    fixed_width = neg + max(e, 0) + 1 + (decimals + 1 if decimals > 0 else 0)
+    if fixed_width <= sci_width:
+        return f"{x:.{decimals}f}"
+
+    return ("-" if neg else "") + digits[0] + ("." + digits[1:] if len(digits) > 1 else "") + f"e{'-' if e < 0 else '+'}{abs(e):02d}"
+
+
+def r_label(x):
+    """Write a sample or group label as R prints it: numbers as as.character() (2.0 "2"), booleans "TRUE" and "FALSE" """
+    if isinstance(x, (bool, np.bool_)):
+        return "TRUE" if x else "FALSE"
+    if isinstance(x, (float, np.floating)):
+        return r_number(x)
+
+    return str(x)
 
 
 def node_positions(names, nodes):
@@ -110,7 +193,7 @@ def node_positions(names, nodes):
     index = pd.Index(nodes)
     pos = index.get_indexer(pd.Index(names))
     if (pos < 0).any():
-        missing = [n for n, p in zip(names, pos) if p < 0]
+        missing = [n for n, p in zip(names, pos, strict=True) if p < 0]
         raise ValueError("not nodes of the graph: " + ", ".join(map(str, missing[:20])))
 
     return pos

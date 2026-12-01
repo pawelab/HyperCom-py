@@ -109,7 +109,6 @@ def test_screen_grids(fixture_steps, memory_gb, mode):
 
 
 def test_memory_tiles(fixture_steps, memory_gb):
-    from hypercom import f2
     kern = kernel.choose_kernel(fixture_steps["inf_mat"], fixture_steps["metadata"], memory_gb)
     assert kern.type == "memory"
     lam = score.make_layout(fixture_steps["inf_mat"], fixture_steps["metadata"], 2, kern).lam

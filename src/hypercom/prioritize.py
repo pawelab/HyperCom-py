@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import os
-import warnings
 from collections.abc import Sequence
 
 import numpy as np
@@ -89,8 +88,19 @@ def check_weights(weights):
     return weights
 
 
+def check_seed(seed):
+    """Return the seed as an integer (numpy's random generator takes whole numbers of at least 0), or None"""
+    if seed is None:
+        return None
+    if not utils.is_whole(seed) or seed < 0:
+        raise ValueError(f"seed must be one whole number of at least 0 (e.g. seed=1), or None; got {seed!r}")
+
+    return int(seed)
+
+
 def weight_name(weight):
-    return f"{weight:g}"
+    """The name of a weight in results and file names, as R writes it (15 significant digits: 0.5 "0.5", 1e5 "1e+05")"""
+    return utils.r_number(weight)
 
 
 def priority_filename(weight):
@@ -99,7 +109,7 @@ def priority_filename(weight):
 
 def prioritize_lr(lrs: pd.DataFrame, adj, inf_mat, metadata: pd.DataFrame, *, weights: float | Sequence[float] = 1,
                   significance: bool = False, seed: int | None = None, exact_priority: bool = False, threads: int | None = None,
-                  memory_gb: float | None = None, resume: bool = True, verbose: bool = True, outdir: str | None = "6.priority",
+                  memory_gb: float | None = None, resume: bool = True, verbose: bool = True, outdir: str | None = None,
                   background: pd.DataFrame | None = None, backend: str = "auto") -> dict[float, pd.DataFrame]:
     """Rank ligand-receptor pairs by signaling strength and specificity
 
@@ -118,7 +128,7 @@ def prioritize_lr(lrs: pd.DataFrame, adj, inf_mat, metadata: pd.DataFrame, *, we
     exact_priority=True scores every pair exactly. Results equal the R package's (HyperCom 0.3.2) given the same background.
 
     Memory grows with the pairs of cells in the same sample (the sum over samples of the squared number of cells): exact scoring
-    needs about 17.6 bytes per pair plus about 1.1 GB. When that is more than memory_gb, pairs are scored in memory mode (about 5.5
+    needs about 20 bytes per pair plus about 1.1 GB. When that is more than memory_gb, pairs are scored in memory mode (about 6
     bytes per pair, priorities within ~1e-11 of exact; needs the default influence method "woodbury"); when neither fits, the run
     stops at the start with the estimate.
 
@@ -146,10 +156,8 @@ def prioritize_lr(lrs: pd.DataFrame, adj, inf_mat, metadata: pd.DataFrame, *, we
         A dict of dataframes keyed by weight, each the pairs of lrs ordered by decreasing priority: the columns of lrs, priority,
         and with significance p and p_adj
     """
-    from hypercom import cache as cache_step
-    from hypercom import screen
-
     weights = check_weights(weights)
+    seed = check_seed(seed)
     for flag, name in [(significance, "significance"), (exact_priority, "exact_priority"), (resume, "resume"), (verbose, "verbose")]:
         utils.check_flag(flag, name)
     kernel.check_memory(memory_gb)
@@ -160,10 +168,23 @@ def prioritize_lr(lrs: pd.DataFrame, adj, inf_mat, metadata: pd.DataFrame, *, we
     if len(lrs) > 0 and not in_graph.any():
         raise ValueError("no interaction of lrs has all its genes in inf_mat: make lrs, adj and inf_mat from the same counts")
     if not in_graph.all():
-        warnings.warn(f"{int((~in_graph).sum())} interactions of lrs have genes that are not nodes of inf_mat (not connected to the rest "
-                      "of the hypergraph) and are left out")
+        utils.warn(f"{int((~in_graph).sum())} interactions of lrs have genes that are not nodes of inf_mat (not connected to the rest of "
+                   "the hypergraph) and are left out")
         lrs = lrs.loc[in_graph].reset_index(drop=True)
     backend = score.choose_backend(backend)
+    threads = utils.get_threads(threads)
+
+    return rank_pairs(lrs, adj, inf_mat, metadata, weights, significance, seed, exact_priority, threads, memory_gb, resume, verbose,
+                      outdir, background, backend)
+
+
+def rank_pairs(lrs, adj, inf_mat, metadata, weights, significance, seed, exact_priority, threads, memory_gb, resume, verbose, outdir,
+               background, backend):
+    """prioritize_lr on checked arguments: lrs from clean_lrdb with all genes in inf_mat, weights from check_weights, seed from
+    check_seed, threads from utils.get_threads and backend from score.choose_backend"""
+    from hypercom import cache as cache_step
+    from hypercom import screen
+
     kern = kernel.choose_kernel(inf_mat, metadata, memory_gb, verbose, backend)
     cached = None
     if resume and outdir is not None:
@@ -173,7 +194,6 @@ def prioritize_lr(lrs: pd.DataFrame, adj, inf_mat, metadata: pd.DataFrame, *, we
             background = cached.background
         else:
             background = generate_background_lrs(lrs, metadata, rng=np.random.default_rng(seed))
-    threads = utils.get_threads(threads)
     if verbose:
         print(f"Scoring {len(lrs)} ligand-receptor pairs" + (f" and screening {len(background)} background pairs" if significance else "")
               + f" on {threads} thread{'s' if threads > 1 else ''}")
@@ -181,14 +201,17 @@ def prioritize_lr(lrs: pd.DataFrame, adj, inf_mat, metadata: pd.DataFrame, *, we
         cached.background = background
 
     run = terms_step.RunInputs(adj, inf_mat, metadata, threads, kern, backend)
-    if significance:
+    if len(lrs) == 0:
+        sp = {"priority": np.empty((0, len(weights))), "background": np.empty((0, len(weights)))}
+        terms = np.empty((0, len(terms_step.TERMS)))
+    elif significance:
         sp = screen.screened_priority(lrs, background, weights, run, cached, exact_priority, verbose)
         if verbose and not exact_priority:
             print(f"  {sp['refined_real']} of {len(lrs)} real pairs needed full scoring; the others' priorities are estimated, typically "
                   "within ~1e-9, with exact p-values and order (exact_priority=True scores all)")
         if sp["no_priority"] > 0:
-            warnings.warn(f"{sp['no_priority']} of {len(background)} background pairs have no priority (NaN) and are left out of the "
-                          f"p-values, which use the other {len(background) - sp['no_priority']}")
+            utils.warn(f"{sp['no_priority']} of {len(background)} background pairs have no priority (NaN) and are left out of the "
+                       f"p-values, which use the other {len(background) - sp['no_priority']}")
     else:
         terms = terms_step.calculate_priority(lrs, run, cached, verbose)
 

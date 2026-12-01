@@ -1,6 +1,5 @@
 """Pipeline steps 0-1: counts of the ligand and receptor genes, and the interactions whose genes are all expressed"""
 import re
-import warnings
 
 import anndata
 import numpy as np
@@ -55,7 +54,7 @@ def clean_lrdb(lrdb, arg="lrdb", empty_ok=False):
     drop = no_ligand | no_receptor
     if drop.any():
         names = [str(x) for x in clean.iloc[:, 0].to_numpy()[drop][:10]]
-        warnings.warn(f"{int(drop.sum())} interactions of {arg} have no ligand or no receptor and are left out: " + ", ".join(names))
+        utils.warn(f"{int(drop.sum())} interactions of {arg} have no ligand or no receptor and are left out: " + ", ".join(names))
         clean = clean.loc[~drop].reset_index(drop=True)
     if len(clean) == 0 and not empty_ok:
         raise ValueError(f"{arg} has no interactions")
@@ -99,7 +98,7 @@ def lrdb_genes(lrdb):
     return genes
 
 
-def filter_counts(counts, lrdb, *, layer=None, outfile="0.counts.h5ad"):
+def filter_counts(counts, lrdb, *, layer=None, outfile=None):
     """Filter counts matrix to ligand and receptor genes
 
     `filter_counts` returns the counts with only ligand and receptor genes
@@ -121,28 +120,44 @@ def filter_counts(counts, lrdb, *, layer=None, outfile="0.counts.h5ad"):
         An AnnData with cells as observations and only the ligand and receptor genes with greater than 0 expression as variables
     """
     lrdb = clean_lrdb(lrdb)
-    X, cells, genes = utils.read_counts(counts, layer)
-    lr_genes = set(lrdb_genes(lrdb))
+    lr_genes = lrdb_genes(lrdb)
+    X, cells, genes = utils.read_counts(counts, layer, lr_genes)
+    cc_counts = filter_lr_genes(X, cells, genes, lr_genes)
+
+    if outfile is not None:
+        utils.check_outfile(outfile)
+        cc_counts.write_h5ad(outfile)
+    return cc_counts
+
+
+TRANSPOSED = "counts has cells as columns: give a cell x gene table (AnnData orientation), e.g. counts.T"
+
+
+def filter_lr_genes(X, cells, genes, lr_genes):
+    """filter_counts on read counts (utils.read_counts) and the genes of a clean lrdb; an AnnData of the expressed lrdb genes"""
+    lr_genes = set(lr_genes)
     in_lrdb = np.array([g in lr_genes for g in genes], dtype=bool)
-    if not in_lrdb.any() and any(c in lr_genes for c in cells):
-        raise ValueError("counts has genes as row names: give a cell x gene table (AnnData orientation), e.g. counts.T")
+    named_like_genes = [c for c in cells if c in lr_genes]
+    if not in_lrdb.any() and named_like_genes:
+        raise ValueError(TRANSPOSED)
+    if named_like_genes:
+        raise ValueError("cell names of counts must differ from the gene names of lrdb (cells and genes are both nodes of the hypergraph, "
+                         "so they would merge); cells named like a gene: " + ", ".join(named_like_genes[:10])
+                         + (f" and {len(named_like_genes) - 10} more" if len(named_like_genes) > 10 else "")
+                         + ". Rename these cells, e.g. with their sample as prefix")
     first = ~pd.Index(genes).duplicated(keep="first")
     dup_genes = pd.unique(genes[in_lrdb & ~first])
     if len(dup_genes) > 0:
-        warnings.warn("gene names used by several columns of counts, the first column is kept: " + ", ".join(dup_genes))
+        utils.warn("gene names used by several columns of counts, the first column is kept: " + ", ".join(dup_genes))
     features = np.flatnonzero(in_lrdb & first)
     exp = X[:, features]
     if exp.nnz > 0 and np.nanmin(exp.data) < 0:
         raise ValueError("counts has negative values (scaled data?): give raw or normalized counts; HyperCom uses whether each gene is "
                          "above 0 in each cell")
     keep = nan_colsums(exp) > 0
-    cc_counts = anndata.AnnData(X=exp[:, np.flatnonzero(keep)].tocsr(), obs=pd.DataFrame(index=cells),
-                                var=pd.DataFrame(index=genes[features[keep]]))
 
-    if outfile is not None:
-        utils.check_outfile(outfile)
-        cc_counts.write_h5ad(outfile)
-    return cc_counts
+    return anndata.AnnData(X=exp[:, np.flatnonzero(keep)].tocsr(), obs=pd.DataFrame(index=cells),
+                           var=pd.DataFrame(index=genes[features[keep]]))
 
 
 def nan_colsums(X):
@@ -152,7 +167,7 @@ def nan_colsums(X):
     return np.asarray(X.sum(axis=0)).ravel()
 
 
-def generate_lrs_table(counts, lrdb, *, outfile="1.lrs.csv"):
+def generate_lrs_table(counts, lrdb, *, outfile=None):
     """Generate a table of ligand-receptor interactions present in a counts matrix
 
     `generate_lrs_table` returns a dataframe of ligand-receptor interactions present in a counts matrix
@@ -167,16 +182,22 @@ def generate_lrs_table(counts, lrdb, *, outfile="1.lrs.csv"):
     Returns:
         A dataframe of ligand-receptor interactions in the format of lrdb with only interactions present in the counts
     """
-    lrdb = clean_lrdb(lrdb)
+    lrs = lrs_expressed(counts, clean_lrdb(lrdb))
+
+    if outfile is not None:
+        utils.check_outfile(outfile)
+        lrs.to_csv(outfile, index=False)
+    return lrs
+
+
+def lrs_expressed(counts, lrdb):
+    """generate_lrs_table on a clean lrdb (clean_lrdb)"""
     genes = lrdb.iloc[:, 1:]
     found = genes.isin(set(counts.var_names)) | genes.isna()
     lrs = lrdb.loc[found.all(axis=1).to_numpy()].reset_index(drop=True)
     if len(lrs) > 0:
         lrs = lrs.loc[:, ~lrs.isna().all(axis=0)]
 
-    if outfile is not None:
-        utils.check_outfile(outfile)
-        lrs.to_csv(outfile, index=False)
     return lrs
 
 

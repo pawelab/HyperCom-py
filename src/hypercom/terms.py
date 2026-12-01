@@ -151,7 +151,7 @@ def bound_balance(n, t0, t1):
 
 def pair_keys(ligands, subunits):
     """Name pairs by their genes: the ligand and its receptor subunits, in order, tab-separated"""
-    return ["\t".join([lig] + list(sub)) for lig, sub in zip(ligands, subunits)]
+    return ["\t".join([lig] + list(sub)) for lig, sub in zip(ligands, subunits, strict=True)]
 
 
 def lrs_subunits(lrs):
@@ -173,7 +173,7 @@ def pair_grids(ligands, receptors):
     """The distinct (ligand, receptor subunit) grids of pairs, in order of first appearance by receptor column"""
     grids = []
     for col in range(receptors.shape[1]):
-        for lig, rec in zip(ligands, receptors[:, col]):
+        for lig, rec in zip(ligands, receptors[:, col], strict=True):
             if not pd.isna(rec):
                 grids.append((lig, str(rec)))
 
@@ -422,7 +422,7 @@ def score_priority(terms, weight=1):
     total = math.fsum(w)
     out = np.empty(len(terms))
     for i, row in enumerate(np.asarray(terms, dtype=np.float64)):
-        logs = [r_log(t) * wk for t, wk in zip(row, w) if wk != 0]
+        logs = [r_log(t) * wk for t, wk in zip(row, w, strict=True) if wk != 0]
         s = math.fsum(logs) if not any(math.isnan(v) for v in logs) else math.nan
         out[i] = cr_exp(s / total) if not math.isnan(s) else math.nan
 

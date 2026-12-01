@@ -302,4 +302,4 @@ def screen_lambda(layout, A, B, lig, rec, threads, backend="cpu", keep_ids=False
     _core.screen_lambda(*layout.lam.core_args(), A, B, layout.sample_ids, lig, rec, threads, screen_cpu.id_budget(layout.total, True),
                         keep_ids, layout.lam.p, *out)
 
-    return dict(zip(screen_cpu.NAMES, out))
+    return dict(zip(screen_cpu.NAMES, out, strict=True))

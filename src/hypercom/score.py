@@ -167,7 +167,7 @@ def grid_inputs(inf_mat, layout, ligands, receptors):
     ligands = [None if x is None or (not isinstance(x, str) and pd.isna(x)) else str(x) for x in ligands]
     receptors = [None if x is None or (not isinstance(x, str) and pd.isna(x)) else str(x) for x in receptors]
     check_genes([g for g in ligands + receptors if g is not None], inf_mat.nodes)
-    if any((l is None) != (r is None) for l, r in zip(ligands, receptors)):
+    if any((l is None) != (r is None) for l, r in zip(ligands, receptors, strict=True)):
         raise ValueError("each pair needs both a ligand and a receptor, or neither for the network score")
     lig_genes = list(dict.fromkeys(l for l in ligands if l is not None))
     rec_genes = list(dict.fromkeys(r for r in receptors if r is not None))

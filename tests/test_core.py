@@ -79,13 +79,13 @@ def test_screen(name, threads):
     for kept in [False, True, True]:
         out = [np.empty((n, len(lig)), order="F") for _ in range(4)]
         _core.screen_blocks(x["blocks"], x["A"], x["B"], x["sample"], lig, rec, threads, 0.0, kept, *out)
-        for k, o in zip(NAMES, out):
+        for k, o in zip(NAMES, out, strict=True):
             assert same(o, x["want"]("screen." + k)), k
         if "bytes" in x:
             out = [np.empty((n, len(lig)), order="F") for _ in range(4)]
             _core.screen_lambda(x["bytes"], x["base"], x["toff"], x["D"], x["A"], x["B"], x["sample"], lig, rec, threads, 0.0, kept, x["p"],
                                 *out)
-            for k, o in zip(NAMES, out):
+            for k, o in zip(NAMES, out, strict=True):
                 assert same(o, x["want"]("screen_lambda." + k)), k
     _core.screen_release()
 

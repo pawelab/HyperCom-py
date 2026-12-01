@@ -178,7 +178,7 @@ def test_threads_and_passes_heavy_ties(threads):
     want = kernel_cpu.score_grids_cpu(layout, A, B, lig, rec, 1)
     for passes in [1, 3]:
         got = kernel_cpu.score_grids_cpu(layout, A, B, lig, rec, threads, passes)
-        assert all(np.array_equal(x, y, equal_nan=True) for x, y in zip(want, got))
+        assert all(np.array_equal(x, y, equal_nan=True) for x, y in zip(want, got, strict=True))
 
 
 needs_gpu = pytest.mark.skipif(not kernel_gpu.gpu_available(), reason="no GPU")

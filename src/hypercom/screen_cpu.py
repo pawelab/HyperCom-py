@@ -42,7 +42,7 @@ def screen_blocks(layout, A, B, lig, rec, threads, keep_ids=False):
     out = [np.empty((layout.n, len(lig)), order="F") for _ in range(4)]
     _core.screen_blocks(layout.blocks, A, B, layout.sample_ids, lig, rec, threads, id_budget(layout.total, False), keep_ids, *out)
 
-    return dict(zip(NAMES, out))
+    return dict(zip(NAMES, out, strict=True))
 
 
 def release():

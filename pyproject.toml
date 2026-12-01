@@ -4,21 +4,36 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "hypercom"
-version = "0.2.0.dev0"
+dynamic = ["version"]
 description = "Cell-resolved cell-cell communication from a hypergraph of ligand-receptor expression (Python port of the HyperCom R package)"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{name = "Justin Moy"}, {name = "Pawel Przytycki"}]
+keywords = ["single-cell", "cell-cell communication", "ligand-receptor", "hypergraph", "scRNA-seq", "anndata", "scanpy"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: C++",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
 dependencies = ["numpy>=1.24", "scipy>=1.10", "pandas>=2.0", "anndata>=0.9", "psutil>=5.9"]
 
 [project.optional-dependencies]
 gpu = ["cupy-cuda12x>=13"]
+scanpy = ["scanpy>=1.9"]
 test = ["pytest"]
 
 [project.urls]
-Homepage = "https://github.com/pawelab/HyperCom"
+Homepage = "https://github.com/pawelab/HyperCom-py"
+Repository = "https://github.com/pawelab/HyperCom-py"
+Issues = "https://github.com/pawelab/HyperCom-py/issues"
 
 [tool.scikit-build]
 minimum-version = "build-system.requires"
@@ -26,6 +41,10 @@ build-dir = "build/{wheel_tag}"
 wheel.packages = ["src/hypercom"]
 wheel.py-api = "cp312"
 sdist.include = ["csrc/core/*.h", "csrc/core/CORE_REF"]
+
+[tool.scikit-build.metadata.version]
+provider = "scikit_build_core.metadata.regex"
+input = "src/hypercom/__init__.py"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

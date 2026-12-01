@@ -1,8 +1,7 @@
 """HyperCom: cell-resolved cell-cell communication from a hypergraph of ligand-receptor expression
 
-Python port of the HyperCom R package (github.com/pawelab/HyperCom), following R HyperCom 0.3.2: same steps, same results (the
-exact scores to the bit), with Python names. `hypercom.run()` runs the whole pipeline, `hypercom.run_scanpy()` runs it on a scanpy
-AnnData.
+Python port of the HyperCom R package (github.com/pawelab/HyperCom): the same steps and results, with Python names. `hypercom.run()`
+runs the whole pipeline, `hypercom.run_scanpy()` runs it on a scanpy AnnData.
 """
 from hypercom.data import load_example
 from hypercom.data import load_lrdb
@@ -25,3 +24,7 @@ from hypercom.prioritize import prioritize_lr
 from hypercom.score import score_hypercom
 
 __version__ = "0.2.0.dev0"
+
+__all__ = ["Adjacency", "DenseInfluence", "HyperComResult", "Influence", "__version__", "add_scores", "filter_counts",
+           "generate_adjacency_matrix", "generate_hyperedges", "generate_inf_mat", "generate_lrs_table", "generate_metadata",
+           "load_adjacency", "load_example", "load_inf_mat", "load_lrdb", "prioritize_lr", "run", "run_scanpy", "score_hypercom"]

@@ -878,7 +878,7 @@ extern "C" __global__ void key_parts(const double *a, const double *b, const i64
   c2[k] = sw_round_shift(hc::fixlog52_bits((u64) __double_as_longlong(b[k])) - lD52[k], sh);
 }
 
-// Lambda of one chunk made from the factors, the arithmetic of grid.cuh's lambda_pass (influence.h's influence_lambda): pass 0 (rows
+// Lambda of one chunk made from the factors (lambda_entry, as grid.cuh's lambda_pass): pass 0 (rows
 // i, lanes j of the chunk) keeps fixlog52(F(i, j) / D_j) at the entry's slot, pass 1 (rows j of the chunk, lanes i <= (j | 7)) adds
 // fixlog52(F(j, i) / D_i) and keeps Lambda and the chunk's least and largest. Slots are numbered from the chunk's first (tile column
 // J0); CTA b works on row b / nlb, lanes 256 (b % nlb) + threadIdx.x from the first lane.
@@ -900,31 +900,7 @@ extern "C" __global__ void __launch_bounds__(256) lambda_chunk(int pass, const i
   const i64 first = 256 * (b % nlb) + (pass == 0 ? jlo : 0);
   if(first > hi_other || first + 255 < lo_other) return;
   const bool want = other >= lo_other && other <= hi_other && other != row;
-  const int mr = cell[row], mo = want ? cell[other] : cell[row];
-  double acc = 0.0;
-  for(i64 k = nptr[mr]; k < nptr[mr + 1]; ++k){
-    const double z = Zen[(i64) nedge[k] * N + mo];
-    acc = __dadd_rn(acc, __dmul_rn(ny[k], z));
-  }
-  if(!want) return;
-  const double Fv = __dmul_rn(rc, acc);
-  const double f = __longlong_as_double((long long) div_bits_rn(Fv, Dn[other]));
-  if(!(f > 0) || !(f < 1.0 / 0.0)){
-    atomicAdd(bad, 1u);
-    return;
-  }
-  const i64 fl = hc::fixlog52_bits((u64) __double_as_longlong(f));
-  const i64 i = pass == 0 ? row : other, j = pass == 0 ? other : row;
-  const i64 slot = (i64) (hc::tile_offset48(i, j) / 6) - 64 * (J0 * (J0 + 1) / 2);
-  if(pass == 0){
-    lam[slot] = fl;
-    return;
-  }
-  const i64 v = lam[slot] + fl, sft = sh + 1;
-  const i64 l = -((v + ((i64) 1 << (sft - 1))) >> sft);
-  lam[slot] = l;
-  atomicMin((long long *) mm, (long long) l);
-  atomicMax((long long *) mm + 1, (long long) l);
+  lambda_entry(pass, cell, row, other, want, -64 * (J0 * (J0 + 1) / 2), nptr, nedge, ny, Zen, N, Dn, rc, sh, lam, mm, bad);
 }
 
 // A chunk's slots as 6-byte offsets from its base (uint16 words; unset slots, the diagonal and past the block, stay 0); *wide counts
@@ -947,33 +923,11 @@ extern "C" __global__ void lambda_chunk_write(const i64 *lam, i64 n6, i64 base, 
   w[2] = (unsigned short) (d >> 32);
 }
 
-// Columns [c0, c0 + w) of a within-sample block of F, grid.cuh's fill_blocks entry for entry, column-major from column c0
+// Columns [c0, c0 + w) of a within-sample block of F (fill_tile), column-major from column c0
 extern "C" __global__ void __launch_bounds__(256) fill_panel(const int *cell, i64 s, i64 c0, i64 w, const i64 *nptr, const int *nedge,
                                                              const double *ny, const double *Zen, i64 N, const double *rs,
                                                              const double *delta, double r, double rc, double *out){
-  __shared__ double tile[32][33];
-  const i64 i0 = (i64) blockIdx.y * 32, j0 = c0 + (i64) blockIdx.x * 32, cend = c0 + w;
-  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-  const i64 j = j0 + lane;
-  const int mj = j < cend ? cell[j] : 0;
-  for(int q = 0; q < 4; ++q){
-    const i64 i = i0 + warp * 4 + q;
-    double f = 0.0;
-    if(i < s && j < cend){
-      const int mi = cell[i];
-      double acc = 0.0;
-      for(i64 k = nptr[mi]; k < nptr[mi + 1]; ++k) acc = __dadd_rn(acc, __dmul_rn(ny[k], Zen[(i64) nedge[k] * N + mj]));
-      f = __dmul_rn(rc, acc);
-      if(mi == mj) f = __dadd_rn(f, __longlong_as_double((long long) div_bits_rn(__dmul_rn(r, rs[mj]), delta[mj])));
-    }
-    tile[warp * 4 + q][lane] = f;
-  }
-  __syncthreads();
-  for(int q = 0; q < 4; ++q){
-    const int jl = warp * 4 + q;
-    const i64 jj = j0 + jl, ii = i0 + lane;
-    if(jj < cend && ii < s) out[(jj - c0) * s + ii] = tile[lane][jl];
-  }
+  fill_tile(cell, s, c0, c0 + w, (i64) blockIdx.y * 32, c0 + (i64) blockIdx.x * 32, nptr, nedge, ny, Zen, N, rs, delta, r, rc, out);
 }
 
 // Ranking passes by bucket ranking: a pass's keys and cell pairs are emitted into a pool (bucket_emit), counted per fine bucket
@@ -992,28 +946,6 @@ extern "C" __global__ void pool_fcount(const u64 *keys, i64 m, TABLE_ARGS, PASS_
   const i64 f = sw_fine(t, ps, keys[v]);
   if(f < 0) atomicAdd(bad, 1u);
   else atomicAdd(fcnt + f, 1u);
-}
-
-__device__ __forceinline__ unsigned sw_scan256(unsigned v, unsigned *wsum, unsigned *tot){
-  const unsigned lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-  unsigned x = v;
-  for(int o = 1; o < 32; o <<= 1){
-    const unsigned y = __shfl_up_sync(0xFFFFFFFFu, x, o);
-    if(lane >= (unsigned) o) x += y;
-  }
-  if(lane == 31) wsum[warp] = x;
-  __syncthreads();
-  if(threadIdx.x < 8){
-    unsigned w = wsum[threadIdx.x];
-    for(int o = 1; o < 8; o <<= 1){
-      const unsigned y = __shfl_up_sync(0xFFu, w, o);
-      if(threadIdx.x >= (unsigned) o) w += y;
-    }
-    wsum[threadIdx.x] = w;
-    if(threadIdx.x == 7) *tot = w;
-  }
-  __syncthreads();
-  return x - v + (warp ? wsum[warp - 1] : 0u);
 }
 
 struct PartSmem64 {
@@ -1065,7 +997,7 @@ extern "C" __global__ void __launch_bounds__(SPT) pool_scatter(int fine, int shi
   }
   __syncthreads();
   const unsigned h = sm.hist[threadIdx.x];
-  sm.lbase[threadIdx.x] = sw_scan256(h, sm.wsum, &sm.tot);
+  sm.lbase[threadIdx.x] = scan256(h, sm.wsum, &sm.tot);
   sm.gbase[threadIdx.x] = h ? atomicAdd(cur + threadIdx.x, h) : 0u;
   __syncthreads();
 #pragma unroll

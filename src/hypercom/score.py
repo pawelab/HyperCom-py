@@ -334,7 +334,7 @@ def gpu_builds(inf_mat, layout, what):
         if int(layout.sizes.max(initial=0)) > 65535:
             return False
         need = layout.total * 8 + factors
-    return need + (256 << 20) <= kernel_gpu.gpu_budget()
+    return kernel_gpu.card_fits(need, 256 << 20)
 
 
 def gpu_sweeps(inf_mat, layout, what):
@@ -357,7 +357,7 @@ def gpu_sweeps(inf_mat, layout, what):
         need = layout.total * (3 + kernel_gpu.BUCKET_BYTES)
     else:
         need = layout.total * (8 + kernel_gpu.BUCKET_BYTES)
-    return need + (256 << 20) > budget
+    return not kernel_gpu.card_fits(need, 256 << 20)
 
 
 def choose_backend(backend):

@@ -314,29 +314,6 @@ extern "C" __global__ void count_cells32(KEY_ARGS, TILE_ARGS, BUCKET_ARGS, unsig
 #define PCOLS 8
 #define PCAP (PT * PCOLS)
 
-// Exclusive scan of 256 counters by a block of 256 threads (counter t in thread t); returns the total in *tot
-__device__ __forceinline__ unsigned scan256(unsigned v, unsigned *wsum, unsigned *tot){
-  const unsigned lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-  unsigned x = v;
-  for(int o = 1; o < 32; o <<= 1){
-    const unsigned y = __shfl_up_sync(0xFFFFFFFFu, x, o);
-    if(lane >= (unsigned) o) x += y;
-  }
-  if(lane == 31) wsum[warp] = x;
-  __syncthreads();
-  if(threadIdx.x < 8){
-    unsigned w = wsum[threadIdx.x];
-    for(int o = 1; o < 8; o <<= 1){
-      const unsigned y = __shfl_up_sync(0xFFu, w, o);
-      if(threadIdx.x >= (unsigned) o) w += y;
-    }
-    wsum[threadIdx.x] = w;
-    if(threadIdx.x == 7) *tot = w;
-  }
-  __syncthreads();
-  return x - v + (warp ? wsum[warp - 1] : 0u);
-}
-
 struct PartSmem {
   unsigned hist[256], lbase[256], gbase[256], wsum[8], tot;
   u64 key[PCAP];
@@ -627,7 +604,6 @@ extern "C" __global__ void bound_sums(KEY_ARGS, TILE_ARGS, BUCKET_ARGS, const u6
 // 32 consecutive cells j of one row i, read 32 neighbouring doubles. Pass 0 (rows i, lanes j) keeps fixlog52(f_ij) at the entry's
 // tile slot; pass 1 (rows j, lanes i) adds fixlog52(f_ji), keeps Lambda and the block's least and largest; lambda_write stores the
 // 6-byte offsets from the block's base. The base (least - MARGIN, not the core's libm estimate) moves no key: a key adds the base back.
-
 extern "C" __global__ void __launch_bounds__(256) lambda_pass(int pass, const int *cell, i64 s, i64 toff6, const i64 *nptr,
                                                               const int *nedge, const double *ny, const double *Zen, i64 N, const double *Dn,
                                                               double rc, int sh, i64 *lam, i64 *mm, unsigned *bad){
@@ -636,31 +612,7 @@ extern "C" __global__ void __launch_bounds__(256) lambda_pass(int pass, const in
   const i64 lo_other = pass == 0 ? (row & ~(i64) 7) : 0, hi_other = pass == 0 ? s - 1 : min(s - 1, row | 7);
   if((i64) blockIdx.x * 256 > hi_other || (i64) blockIdx.x * 256 + 255 < lo_other) return;
   const bool want = other >= lo_other && other <= hi_other && other != row;
-  const int mr = cell[row], mo = want ? cell[other] : cell[row];
-  double acc = 0.0;
-  for(i64 k = nptr[mr]; k < nptr[mr + 1]; ++k){
-    const double z = Zen[(i64) nedge[k] * N + mo];
-    acc = __dadd_rn(acc, __dmul_rn(ny[k], z));
-  }
-  if(!want) return;
-  const double F = __dmul_rn(rc, acc);
-  const double f = __longlong_as_double((long long) div_bits_rn(F, Dn[other]));
-  if(!(f > 0) || !(f < 1.0 / 0.0)){
-    atomicAdd(bad, 1u);
-    return;
-  }
-  const i64 fl = hc::fixlog52_bits((u64) __double_as_longlong(f));
-  const i64 i = pass == 0 ? row : other, j = pass == 0 ? other : row;
-  const i64 slot = toff6 + (i64) (hc::tile_offset48(i, j) / 6);
-  if(pass == 0){
-    lam[slot] = fl;
-    return;
-  }
-  const i64 v = lam[slot] + fl, sft = sh + 1;
-  const i64 l = -((v + ((i64) 1 << (sft - 1))) >> sft);
-  lam[slot] = l;
-  atomicMin((long long *) mm, (long long) l);
-  atomicMax((long long *) mm + 1, (long long) l);
+  lambda_entry(pass, cell, row, other, want, toff6, nptr, nedge, ny, Zen, N, Dn, rc, sh, lam, mm, bad);
 }
 
 // The 6-byte offsets of a block's n6 slots from its base into the tile words (uint16, slot k at words 3 k .. 3 k + 2); unset slots (the
@@ -678,36 +630,11 @@ extern "C" __global__ void lambda_write(const i64 *lam, i64 toff6, i64 n6, i64 b
   w[2] = (unsigned short) (d >> 32);
 }
 
-// The exact kernels' within-sample block of F on the GPU, the core's fill_block (influence.h) entry for entry: F(i, j) = rc * (the sum
-// over node m_i's hyperedges, ascending, of Y * Z[e, m_j]) + (r rs[m_j]) / delta[m_j] on the diagonal, by separate IEEE operations in
-// the core's order. A CTA makes a tile of 32 rows x 32 columns (each warp 4 rows, lanes the columns: hyperedge-major Z, neighbouring
-// reads) and writes it column-major (out[j s + i]) through shared memory, so the writes are neighbouring too.
+// The exact kernels' within-sample block of F on the GPU (fill_tile), column-major (out[j s + i])
 extern "C" __global__ void __launch_bounds__(256) fill_blocks(const int *cell, i64 s, const i64 *nptr, const int *nedge, const double *ny,
                                                               const double *Zen, i64 N, const double *rs, const double *delta, double r,
                                                               double rc, double *out){
-  __shared__ double tile[32][33];
-  const i64 i0 = (i64) blockIdx.y * 32, j0 = (i64) blockIdx.x * 32;
-  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-  const i64 j = j0 + lane;
-  const int mj = j < s ? cell[j] : 0;
-  for(int q = 0; q < 4; ++q){
-    const i64 i = i0 + warp * 4 + q;
-    double f = 0.0;
-    if(i < s){
-      const int mi = cell[i];
-      double acc = 0.0;
-      for(i64 k = nptr[mi]; k < nptr[mi + 1]; ++k) acc = __dadd_rn(acc, __dmul_rn(ny[k], Zen[(i64) nedge[k] * N + mj]));
-      f = __dmul_rn(rc, acc);
-      if(mi == mj) f = __dadd_rn(f, __longlong_as_double((long long) div_bits_rn(__dmul_rn(r, rs[mj]), delta[mj])));
-    }
-    tile[warp * 4 + q][lane] = f;
-  }
-  __syncthreads();
-  for(int q = 0; q < 4; ++q){
-    const int jl = warp * 4 + q;
-    const i64 jj = j0 + jl, ii = i0 + lane;
-    if(jj < s && ii < s) out[jj * s + ii] = tile[lane][jl];
-  }
+  fill_tile(cell, s, 0, s, (i64) blockIdx.y * 32, (i64) blockIdx.x * 32, nptr, nedge, ny, Zen, N, rs, delta, r, rc, out);
 }
 
 // The bounds of many grids from their integer sums, divided as the CPU divides them (hypercom-py screen_cpu.write_bounds: count x (K - 1)

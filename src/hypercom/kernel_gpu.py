@@ -64,9 +64,23 @@ def internal_error(what):
 
 
 def read_cuda(name):
-    """A CUDA source vendored from hypercom-core (include/hypercom/gpu, with keys.h; hypercom-core's tools/vendor.py --gpu)"""
+    """A CUDA source vendored from hypercom-core (include/hypercom/gpu, with keys.h; hypercom-core's tools/vendor.py --gpu), ending in a
+    comment with the MD5 of the headers it includes: CuPy's kernel cache is keyed on the source text alone, so a changed header then
+    compiles again instead of loading a stale kernel"""
+    import hashlib
     with open(os.path.join(CUDA_DIR, "hypercom", "gpu", name), encoding="utf-8") as fh:
-        return fh.read()
+        source = fh.read()
+    digest = hashlib.md5()
+    for header in (("keys.h",), ("gpu", "common.cuh")):
+        with open(os.path.join(CUDA_DIR, "hypercom", *header), "rb") as fh:
+            digest.update(fh.read())
+
+    return source + f"\n// included headers {digest.hexdigest()}\n"
+
+
+def card_fits(need, margin=64 << 20):
+    """Whether need bytes and a margin fit in what the GPU can still give (gpu_budget)"""
+    return need + margin <= gpu_budget()
 
 
 SOURCE = read_cuda("grid.cuh")
@@ -641,10 +655,12 @@ def rank_method(layout):
 
 
 def fits(layout, per_entry):
+    """Whether a layout's grids fit on the GPU whole (its blocks or tiles, unless already there, and per_entry bytes per entry), and the
+    bytes they need"""
     need = resident_bytes(layout) + layout.total * per_entry + (64 << 20)
     if layout.gpu is not None or layout.gpu_blocks is not None or (layout.lam is not None and layout.lam.gpu_words is not None):
         need -= resident_bytes(layout)
-    return need <= gpu_budget(), need
+    return card_fits(need, 0), need
 
 
 def sweeps(layout, per_entry):

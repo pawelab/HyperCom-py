@@ -300,7 +300,7 @@ extern "C" __global__ void quot_check(const double *a, const double *b, const do
 @needs_gpu
 def test_gpu_hist16_carry():
     """The sweep kernels' 16-bit shared counters (hist16_add) count exactly when a low-half wrap and high-half adds meet in one word:
-    bucket 0 wraps once while 1023 threads add to bucket 1 at 65535 (one block per trial, about 4 % of trials hit the window; the
+    bucket 0 wraps once while 1023 threads add to bucket 1 at 65535 (one block per trial, some trials hit the window; the
     counts as screen_count flushes them)"""
     import cupy as cp
     from hypercom import kernel_sweep

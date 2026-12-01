@@ -1,18 +1,21 @@
 """The grid kernels' memory: the run's budget, the estimate of exact scoring and memory mode, and the choice between them
 
 As the R package's R/kernel.R: exact scoring needs about EXACT_BYTES (18) bytes per within-sample cell pair (the block of F 8, the
-bucket id 2, the key slot 6, as R's 16, plus the port's buffers: measured 4.13 GiB peak on 1.56e8 pairs), memory mode (log-domain
-keys in tiles, 1-3 passes) 5-11 bytes; each estimate is raised by 10% and 1 GiB for the rest of the run.
+bucket id 2, the key slot 6, plus buffers), memory mode (log-domain keys in tiles, 3 passes) about 5.25 bytes; each estimate is raised
+by 10% and 1 GiB for the rest of the run. The constants shared with R come from the core (CORE, _core.kernel_constants()).
 """
 import os
 
 import numpy as np
 import psutil
 
+from hypercom import _core
+
 MEMORY_PASSES = 3
-PASS_SLACK_DIV = 8
-PASS_SLACK_MAX = 1 << 26
-KEY_BITS = 44
+CORE = _core.kernel_constants()
+PASS_SLACK_DIV = CORE["pass_slack_div"]
+PASS_SLACK_MAX = CORE["pass_slack_max"]
+KEY_BITS = CORE["key_bits"]
 EXACT_BYTES = 18
 
 

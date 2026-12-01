@@ -33,7 +33,6 @@ class GridLayout:
         self.gpu_blocks = None
         self.lam = None
         self.passes = None
-        self.work = None
         self.order = None
         self.gpu = None
         self.inf_mat = None

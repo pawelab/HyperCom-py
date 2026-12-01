@@ -16,8 +16,8 @@ from hypercom import kernel
 from hypercom import score
 
 TERMS = ["frac", "pct_min", "max", "balance", "purity"]
-CACHE_BUDGET = 24 << 20
-GRID_ENTRY_BYTES = 10
+CACHE_BUDGET = kernel.CORE["cache_budget"]
+GRID_ENTRY_BYTES = kernel.CORE["grid_entry_bytes"]
 
 
 def r_mean(x):

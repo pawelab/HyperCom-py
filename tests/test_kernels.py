@@ -62,6 +62,32 @@ def brute_force(layout, a, b, net):
 CHOICES = [0.0, 0.25, 0.5, 1.0, np.inf, np.nan, 2.0, 3.0, 1e-300, 1e300]
 
 
+def fixlog52(x):
+    """2^52 ln(x) of one double, by the core"""
+    return int(f2.fixlog_array(np.array([x], dtype=np.float64))[0])
+
+
+def get48(buf, pos):
+    v = 0
+    for k in range(6):
+        v |= int(buf[pos + k]) << (8 * k)
+    return v
+
+
+def tile_offset(i, j):
+    """Byte offset in its block of entry (i, j) of a tile at or above the diagonal tiles (i // TILE <= j // TILE)"""
+    I = i // f2.TILE
+    J = j // f2.TILE
+    return f2.TILE_BYTES * (J * (J + 1) // 2 + I) + 6 * (f2.TILE * (j % f2.TILE) + i % f2.TILE)
+
+
+def tile_value(buf, t0, i, j):
+    """Λ - base of entry (i, j) of the block whose tiles start at t0 (below the diagonal tiles: its mirror)"""
+    if i // f2.TILE > j // f2.TILE:
+        return get48(buf, int(t0) + tile_offset(j, i))
+    return get48(buf, int(t0) + tile_offset(i, j))
+
+
 @pytest.mark.parametrize("seed", [1, 2])
 @pytest.mark.parametrize("passes", [1, 2])
 def test_exact_kernel_vs_brute_force(seed, passes):
@@ -109,12 +135,12 @@ def test_fixlog52_vs_high_precision():
     decimal.getcontext().prec = 60
     for x in xs:
         want = decimal.Decimal(float(x)).ln() * (2 ** 52)
-        got = f2.fixlog52(float(x))
+        got = fixlog52(float(x))
         assert abs(decimal.Decimal(int(got)) - want) <= 1, x
-    assert f2.fixlog52(1.0) == 0
+    assert fixlog52(1.0) == 0
     core = np.empty(len(xs), dtype=np.int64)
     _core.fixlog52(xs, core)
-    assert np.array_equal(core, np.array([f2.fixlog52(float(x)) for x in xs], dtype=np.int64))
+    assert np.array_equal(core, np.array([fixlog52(float(x)) for x in xs], dtype=np.int64))
 
 
 def test_memory_mode_ranks_vs_keys(fixture_steps, memory_gb):
@@ -134,12 +160,12 @@ def test_memory_mode_ranks_vs_keys(fixture_steps, memory_gb):
         net = lig[g] < 0
         c1 = np.empty(layout.n, dtype=np.int64)
         c2 = np.empty(layout.n, dtype=np.int64)
-        f2.grid_keys(lam.bytes, layout.row_sample, np.ones(layout.n) if net else A[:, lig[g]], np.ones(layout.n) if net else B[rec[g]], net,
+        f2.grid_keys(layout.row_sample, np.ones(layout.n) if net else A[:, lig[g]], np.ones(layout.n) if net else B[rec[g]], net,
                      sh, lam.base, lam.lD52, lam.kD, c1, c2)
         keys = []
         for s, m in enumerate(layout.sizes):
             st = layout.starts[s]
-            K = np.array([[c1[st + i] + c2[st + j] + (-1 if net else 1) * f2.tile_value(lam.bytes, lam.toff[s], i, j) for j in range(m)]
+            K = np.array([[c1[st + i] + c2[st + j] + (-1 if net else 1) * tile_value(lam.bytes, lam.toff[s], i, j) for j in range(m)]
                           for i in range(m)], dtype=np.float64)
             K[np.eye(m, dtype=bool)] = np.nan
             keys.append(K)

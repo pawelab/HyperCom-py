@@ -3,7 +3,7 @@
 As the R package's src/core/grid_common.h and the bucket table of src/core/screen.h: an entry's order-preserving uint64 key
 (sortable_key of Q = (a b) / F, 0 for a skipped entry: the diagonal, 0, NaN); from a sample of the keys (every step-th entry of
 each block, counted column-major from the block's first), the sampled key range is cut into 2^COARSE_BITS coarse cells, and each
-cell into the power of two of equal-width sub-buckets nearest above its sampled share of NB_TARGET buckets (at most IDS_MAX);
+cell into the power of two of equal-width sub-buckets nearest above its sampled share of 32768 buckets (at most IDS_MAX);
 keys outside the sampled range go to two catch-alls, 0 and nb + 1. Built in integers by the core (make_buckets), so the same on
 every thread and computer.
 """
@@ -11,13 +11,11 @@ import numpy as np
 
 from hypercom import _core
 
-NB_TARGET = 32768
 COARSE_BITS = 12
 SAMPLE_MIN = 1 << 16
 SCREEN_SAMPLE_BITS = 20
 SAMPLE_STEP = 61
 IDS_MAX = 65533
-SKIP = 0xFFFF
 U64 = np.uint64
 
 assert _core.COARSE_CELLS == 1 << COARSE_BITS

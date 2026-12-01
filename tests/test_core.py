@@ -11,11 +11,12 @@ import numpy as np
 import pytest
 
 from hypercom import _core
+from hypercom import screen_cpu
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 CORE = pathlib.Path(os.environ.get("HYPERCOM_CORE", ROOT.parent / "hypercom-core"))
 FIXTURES = CORE / "tests" / "fixtures"
-NAMES = ["sender_lo", "sender_hi", "receiver_lo", "receiver_hi"]
+NAMES = screen_cpu.NAMES
 
 
 def read_meta(case):

@@ -27,8 +27,6 @@ TILE = 8
 TILE_BYTES = 6 * TILE * TILE
 SLACK = 8
 PASSES = kernel.MEMORY_PASSES
-SIGN = np.uint64(1 << 63)
-U64 = np.uint64
 
 
 def fixlog_array(x):
@@ -39,36 +37,11 @@ def fixlog_array(x):
     return out
 
 
-def fixlog52(x):
-    return int(fixlog_array(np.array([x], dtype=np.float64))[0])
-
-
 def round_shift(v, sh):
     """v / 2^sh rounded half up (sh >= 0), of an int64 or an int64 array"""
     if sh > 0:
         return (v + (np.int64(1) << np.int64(sh - 1))) >> np.int64(sh)
     return v
-
-
-def get48(buf, pos):
-    v = 0
-    for k in range(6):
-        v |= int(buf[pos + k]) << (8 * k)
-    return v
-
-
-def tile_offset(i, j):
-    """Byte offset in its block of entry (i, j) of a tile at or above the diagonal tiles (i // TILE <= j // TILE)"""
-    I = i // TILE
-    J = j // TILE
-    return TILE_BYTES * (J * (J + 1) // 2 + I) + 6 * (TILE * (j % TILE) + i % TILE)
-
-
-def tile_value(buf, t0, i, j):
-    """Λ - base of entry (i, j) of the block whose tiles start at t0 (below the diagonal tiles: its mirror)"""
-    if i // TILE > j // TILE:
-        return get48(buf, int(t0) + tile_offset(j, i))
-    return get48(buf, int(t0) + tile_offset(i, j))
 
 
 class Lambda:
@@ -247,7 +220,7 @@ def check_tiles(A, B, entries):
                          + ": give that with the memory_gb argument")
 
 
-def grid_keys(lam, row_sample, a, b, net, sh, base, lD52, kD, c1, c2):
+def grid_keys(row_sample, a, b, net, sh, base, lD52, kD, c1, c2):
     """Per-cell key parts of a grid: key(i, j) = c1[i] + c2[j] + sgn Λ'[i, j] (Λ' = Λ - base); sgn is -1 for the network grid"""
     bs = base[row_sample]
     if net:
@@ -267,7 +240,7 @@ def key_parts_of(layout):
     def key_parts(net, a, b):
         c1 = np.empty(n, dtype=np.int64)
         c2 = np.empty(n, dtype=np.int64)
-        grid_keys(None, layout.row_sample, a, b, net, sh, lam.base, lam.lD52, lam.kD, c1, c2)
+        grid_keys(layout.row_sample, a, b, net, sh, lam.base, lam.lD52, lam.kD, c1, c2)
         return c1, c2
 
     return key_parts

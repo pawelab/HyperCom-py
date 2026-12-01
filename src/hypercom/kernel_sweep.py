@@ -47,9 +47,8 @@ _module = None
 def module():
     global _module
     if _module is None:
-        div = "-DINTDIV=0" if os.environ.get("HYPERCOM_GPU_DIV", "") == "fp64" else "-DINTDIV=1"
         fast = "-DFKEY_FAST=0" if os.environ.get("HYPERCOM_GPU_FKEY", "") == "exact" else "-DFKEY_FAST=1"
-        _module = cp.RawModule(code=SOURCE, options=kernel_gpu.nvrtc_options(div, fast))
+        _module = cp.RawModule(code=SOURCE, options=kernel_gpu.nvrtc_options(kernel_gpu.div_option(), fast))
         for name in ("sweep_count_l", "sweep_count_f", "sweep_bounds_l", "sweep_bounds_f", "sweep_emit_l", "sweep_emit_f"):
             _module.get_function(name).max_dynamic_shared_size_bytes = STR * STC * 8
     return _module

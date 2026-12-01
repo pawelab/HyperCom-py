@@ -97,8 +97,22 @@ def device():
         d = cp.cuda.Device()
         a = d.attributes
         _device.update(cc=int(d.compute_capability), sms=a["MultiProcessorCount"], l2=a.get("L2CacheSize", 0),
-                       smem=int(os.environ.get("HYPERCOM_GPU_SMEM", 0)) or a["MaxSharedMemoryPerBlockOptin"])
+                       smem=int(os.environ.get("HYPERCOM_GPU_SMEM", 0)) or a["MaxSharedMemoryPerBlockOptin"],
+                       fp64=a.get("SingleToDoublePrecisionPerfRatio", 64))
     return _device
+
+
+FP64_FAST = 4
+
+
+def div_option():
+    """The keys' division: the GPU's own (-DINTDIV=0) on cards with FP64 at least 1/FP64_FAST of FP32 (A100, H100: 1/2; measured on
+    an A100: count sweep -51%), integer division otherwise (RTX cards: 1/64, where it is faster); the same bits either way.
+    HYPERCOM_GPU_DIV=fp64 or int forces one"""
+    forced = os.environ.get("HYPERCOM_GPU_DIV", "")
+    fp64 = forced == "fp64" or (forced != "int" and device()["fp64"] <= FP64_FAST)
+
+    return "-DINTDIV=0" if fp64 else "-DINTDIV=1"
 
 
 def table_bytes(full):
@@ -121,8 +135,7 @@ _module = None
 def module():
     global _module
     if _module is None:
-        div = "-DINTDIV=0" if os.environ.get("HYPERCOM_GPU_DIV", "") == "fp64" else "-DINTDIV=1"
-        _module = cp.RawModule(code=SOURCE, options=nvrtc_options(div))
+        _module = cp.RawModule(code=SOURCE, options=nvrtc_options(div_option()))
     return _module
 
 

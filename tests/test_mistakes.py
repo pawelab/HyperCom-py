@@ -201,3 +201,22 @@ def test_memory_message_numbers_differ():
         assert words in text and "give more with the memory_gb argument" in text
         numbers = re.findall(r"([0-9.,]+) GB", text)
         assert len(numbers) == 3 and (numbers[1] != numbers[2] or "slightly more" in text)
+
+
+def test_readme_quick_start(tmp_path, monkeypatch):
+    """The README's quick start runs as written (its scanpy plot when scanpy is installed)"""
+    readme = os.path.join(os.path.dirname(__file__), "..", "README.md")
+    with open(readme, encoding="utf-8") as fh:
+        blocks = re.findall(r"```python\n(.*?)```", fh.read(), flags=re.S)
+    monkeypatch.chdir(tmp_path)
+    ns = {}
+    exec(compile(blocks[0], "README quick start", "exec"), ns)
+    assert ns["res"].priority[1]["p"].notna().all() and "thbs1_sdc4_hypercom" in ns["adata"].obs
+    assert sorted(os.listdir(tmp_path / "HyperCom" / "6.priority")) == ["priority.1.csv"]
+    if len(blocks) > 1:
+        pytest.importorskip("scanpy")
+        import matplotlib
+        matplotlib.use("Agg")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            exec(compile(blocks[1], "README plot", "exec"), ns)

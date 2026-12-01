@@ -44,7 +44,7 @@ PERMUTE_BYTES = 33
 CELL_BITS = 20
 SCREEN_BATCH = 8
 STATS = {"recount": 0, "big_buckets": 0}
-BOUND_NAMES = ("sender_lo", "sender_hi", "receiver_lo", "receiver_hi")
+BOUND_NAMES = screen_cpu.NAMES
 ISSUES = "https://github.com/pawelab/HyperCom-py/issues"
 OUT_OF_MEMORY = ("the GPU has too little free memory for these grids; run with backend='cpu', or with a smaller memory_gb (memory mode "
                  "needs less), or split the cells into more samples (this changes the results: cells are compared only within their "
@@ -418,6 +418,8 @@ def table_batches(layout, g, kargs, G, threads):
     the core builds the tables on CPU threads without the GIL (make_buckets_batch) while the caller's GPU work on the batch before
     runs. kargs(k) gives grid k's key arguments.
     """
+    if G == 0:
+        return
     from concurrent.futures import ThreadPoolExecutor
     import cupyx
     from hypercom import _core
@@ -489,24 +491,26 @@ class BucketWork:
         self.valid = cp.zeros(1, dtype=cp.uint64)
         self.flag = self.nl[4:5]
         self.spare = cp.zeros(1, dtype=cp.uint32)
+        self.clear = cp.zeros(1, dtype=cp.uint32)
         self.total = cp.zeros(1, dtype=cp.uint64)
 
 
-def partitioned_scatter(layout, g, w, ka, bk, m):
-    """Each valid entry's key and position into its bucket's slots in two partition passes (scatter_super, scatter_fine)"""
+def partitioned_scatter(layout, g, w, ka, bk, m, flag):
+    """Each valid entry's key and position into its bucket's slots in two partition passes (scatter_super, scatter_fine); both stop at once
+    when flag (on the GPU) is set: the counts overflowed and the grid is counted again"""
     mod = module()
     pt = part_tiles(layout, g)
     nsup = -(-m // 256)
     sidx = cp.minimum(cp.arange(nsup, dtype=cp.int64) * 256, m)
     w.scursor[:nsup] = w.start[sidx]
-    mod.get_function("scatter_super")((pt[0].size,), (PT,), ka + pt + (g.sizes, g.starts, g.offsets) + bk + (w.scursor, w.skeys, w.spos),
+    mod.get_function("scatter_super")((pt[0].size,), (PT,), ka + pt + (g.sizes, g.starts, g.offsets) + bk + (w.scursor, w.skeys, w.spos, flag),
                                       shared_mem=part_smem())
     mod.get_function("chunk_counts")((-(-nsup // 256),), (256,), (w.start, np.int64(m), np.int64(nsup), w.nch[1:]))
     w.nch[0] = 0
     w.nch[1:nsup + 1] = cp.cumsum(w.nch[1:nsup + 1])
     mod.get_function("make_chunks")((nsup,), (128,), (w.start, np.int64(m), np.int64(nsup), w.nch, w.chunks))
     nmax = layout.total // PCAP + nsup
-    mod.get_function("scatter_fine")((nmax,), (PT,), (w.chunks, w.nch[nsup:]) + (w.skeys, w.spos) + bk + (w.cursor, w.bkeys, w.bpos),
+    mod.get_function("scatter_fine")((nmax,), (PT,), (w.chunks, w.nch[nsup:]) + (w.skeys, w.spos) + bk + (w.cursor, w.bkeys, w.bpos, flag),
                                      shared_mem=part_smem())
 
 
@@ -570,7 +574,7 @@ def bucket_rank_grid(layout, g, w, ka, par, cb_gpu, cs_gpu, out=None, K_out=None
         count_smem(g, ka, bk, w.cnt, None, sums[1], sums[3], w.valid)
         mod.get_function("scan_counts")((1,), (1024,), (w.cnt, np.int64(m), w.valid, w.flag, np.int32(0), w.total, w.start, total))
     w.cursor[:m] = w.start[:m]
-    partitioned_scatter(layout, g, w, ka, bk, m)
+    partitioned_scatter(layout, g, w, ka, bk, m, w.clear if global_count else w.flag)
     mod.get_function("classify_buckets")((-(-m // 256),), (256,), (w.start, np.int64(m), np.int64(CAP0), np.int64(CAP1), w.lists, w.nl))
     args = (w.nl, w.start, w.bkeys, w.bpos, g.sizes, g.starts, g.offsets, nbl, sums[0], sums[2], w.wide, w.nl[3:])
     rmod.get_function("rank_buckets0")((m,), (256,), (w.lists,) + args, shared_mem=smem[0])

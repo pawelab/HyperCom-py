@@ -379,9 +379,10 @@ __device__ __forceinline__ void partition_write(PartSmem &sm, const u64 *k, cons
 // Pass A: keys from the blocks (tiles of PT rows x PCOLS columns), partitioned by super-bucket into scursor's runs
 extern "C" __global__ void __launch_bounds__(PT) scatter_super(KEY_ARGS, const i64 *tb, const i64 *tr0, const i64 *tc0, const i64 *sizes,
                                                               const i64 *starts, const i64 *offsets, BUCKET_ARGS, unsigned *scursor,
-                                                              u64 *okeys, unsigned *opos){
+                                                              u64 *okeys, unsigned *opos, const unsigned *flag){
   extern __shared__ __align__(16) char smraw[];
   PartSmem &sm = *reinterpret_cast<PartSmem *>(smraw);
+  if(*flag) return;
   const i64 t = blockIdx.x, blk = tb[t], s = sizes[blk], st = starts[blk], off = offsets[blk], t0 = mode == 1 ? toff[blk] : 0,
             r = tr0[t] + threadIdx.x, cb = tc0[t], ce = min(cb + PCOLS, s);
   const bool in = r < s;
@@ -409,10 +410,10 @@ extern "C" __global__ void __launch_bounds__(PT) scatter_super(KEY_ARGS, const i
 // into fcursor's runs (fcursor + 256 x super-bucket)
 extern "C" __global__ void __launch_bounds__(PT) scatter_fine(const unsigned *chunks, const unsigned *nchunks, const u64 *ikeys,
                                                              const unsigned *ipos, BUCKET_ARGS, unsigned *fcursor, u64 *okeys,
-                                                             unsigned *opos){
+                                                             unsigned *opos, const unsigned *flag){
   extern __shared__ __align__(16) char smraw[];
   PartSmem &sm = *reinterpret_cast<PartSmem *>(smraw);
-  if(blockIdx.x >= *nchunks) return;
+  if(*flag || blockIdx.x >= *nchunks) return;
   const unsigned sup = chunks[3 * blockIdx.x], e0 = chunks[3 * blockIdx.x + 1], m = chunks[3 * blockIdx.x + 2];
   u64 k[PCOLS];
   unsigned p[PCOLS];
@@ -559,7 +560,7 @@ extern "C" __global__ void __launch_bounds__(1024) scan_counts(const unsigned *c
 // Buckets by size: list 0 (up to cap0 entries), 1 (up to cap1), 2 (more: ranked by the fallback)
 extern "C" __global__ void classify_buckets(const unsigned *start, i64 m, i64 cap0, i64 cap1, unsigned *lists, unsigned *nl){
   const i64 d = (i64) blockIdx.x * blockDim.x + threadIdx.x;
-  if(d >= m) return;
+  if(d >= m || nl[4]) return;
   const unsigned sz = start[d + 1] - start[d];
   if(sz == 0) return;
   const int w = sz <= cap0 ? 0 : (sz <= cap1 ? 1 : 2);

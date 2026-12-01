@@ -298,6 +298,39 @@ extern "C" __global__ void quot_check(const double *a, const double *b, const do
 
 
 @needs_gpu
+def test_gpu_hist16_carry():
+    """The sweep kernels' 16-bit shared counters (hist16_add) count exactly when a low-half wrap and high-half adds meet in one word:
+    bucket 0 wraps once while 1023 threads add to bucket 1 at 65535 (one block per trial, about 4 % of trials hit the window; the
+    counts as screen_count flushes them)"""
+    import cupy as cp
+    from hypercom import kernel_sweep
+    src = kernel_sweep.SOURCE + r"""
+extern "C" __global__ void hist16_trials(unsigned init, int nlow, unsigned *cg){
+  __shared__ unsigned hist[1];
+  unsigned *c = cg + 2 * blockIdx.x;
+  if(threadIdx.x == 0) hist[0] = init;
+  __syncthreads();
+  if((int) threadIdx.x < nlow) hist16_add(hist, c, 0);
+  else hist16_add(hist, c, 1);
+  __syncthreads();
+  if(threadIdx.x == 0){
+    atomicAdd(c, hist[0] & 0xFFFFu);
+    atomicAdd(c + 1, hist[0] >> 16);
+  }
+}
+"""
+    fn = cp.RawModule(code=src, options=kernel_gpu.nvrtc_options("-DINTDIV=1")).get_function("hist16_trials")
+    trials = 1000
+    for init, nlow in [(0xFFFFFFFF, 1), (0xFFFEFFFF, 1), (0xFFFFFFFF, 64)]:
+        cg = cp.zeros((trials, 2), dtype=cp.uint32)
+        for t in range(trials):
+            fn((1,), (1024,), (np.uint32(init), np.int32(nlow), cg[t]))
+        want = [(init & 0xFFFF) + nlow, (init >> 16) + 1024 - nlow]
+        got = cg.get()
+        assert np.all(got[:, 0] == want[0]) and np.all(got[:, 1] == want[1]), (init, nlow)
+
+
+@needs_gpu
 def test_gpu_upload():
     """The chunked upload copies arrays exactly (sizes off the chunk, two dtypes)"""
     rng = np.random.default_rng(2)

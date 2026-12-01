@@ -449,6 +449,8 @@ def launch_plain(store, name, args):
 SLICE_BYTES = 24 << 20
 WIDE_THREADS = 4 * STR
 LANES_THREADS = 8 * STR
+TOO_MANY_TIES = ("2^32 or more cell pairs fall in one narrow range of keys, too many for memory mode's ranking on the GPU; "
+                 "run with backend='cpu'")
 TOO_LARGE = ("a sample of about a million cells or more (2^40 or more cell pairs within samples) is too large for screening on the GPU; "
              "split the cells into more samples, or run with backend='cpu'")
 
@@ -492,6 +494,17 @@ def launch_slices(store, name, G, args, smem=0, per_sm=1, threads=WIDE_THREADS):
                shared_mem=smem)
 
     store.sweep(launch)
+
+
+def sort_with_permutation(keys):
+    """Sort keys in place and return the permutation (uint64; kernel_gpu.permutation_sort, or CuPy's argsort where this CuPy has no
+    thrust entry point)"""
+    idx = kernel_gpu.permutation_sort(keys)
+    if idx is None:
+        idx = cp.argsort(keys).astype(cp.uint64)
+        keys[...] = keys[idx]
+
+    return idx
 
 
 def recount(store, batch):
@@ -726,6 +739,8 @@ def rank_fine(store, batch, rsum, csum):
     runs = []
     a, acc, m, bl = 1, 0, 0, c0
     for d in range(1, nb + 1):
+        if c[d] >= 2 ** 32:
+            raise ValueError(TOO_MANY_TIES)
         if cost[d] > budget:
             raise MemoryError(kernel_gpu.OUT_OF_MEMORY)
         if m and (acc + cost[d] > budget or m + c[d] >= 2 ** 32):
@@ -769,7 +784,7 @@ def rank_fine(store, batch, rsum, csum):
         if m_ca == 0:
             continue
         seg = cak[o:o + m_ca]
-        idx = kernel_gpu.permutation_sort(seg)
+        idx = sort_with_permutation(seg)
         mod.get_function("pool_sums")((-(-m_ca // 256),), (256,), (seg, idx, cap_[o:o + m_ca], np.int64(m_ca), np.uint64(base), rsum[0],
                                                                   csum[0]))
         del idx
@@ -865,7 +880,7 @@ def rank_buckets(store, batch, rsum, csum, rcnt=None, ccnt=None):
     else:
         cnts = bucket_counts(store, batch)
         Ks = np.full(Gb, K, dtype=np.uint64)
-    cap = pool_capacity(store, BUCKET_BYTES)
+    cap = min(pool_capacity(store, BUCKET_BYTES), 2 ** 32 - 1)
     plans = [plan_passes(cnts[g:g + 1, :int(batch.nb[g]) + 2], batch.nb[g:g + 1], cap)[0] for g in range(Gb)]
     size = max([m for pl in plans for _, _, m, _ in pl] + [1])
     keysA = cp.empty(size, dtype=cp.uint64)
@@ -947,7 +962,7 @@ def rank_buckets(store, batch, rsum, csum, rcnt=None, ccnt=None):
                 for d in cp.concatenate(rest).get().tolist():
                     b0, b1 = int(st[d]), int(st[d + 1])
                     seg = sk[b0:b1].copy()
-                    idx = kernel_gpu.permutation_sort(seg)
+                    idx = sort_with_permutation(seg)
                     mod.get_function("pool_sums")((-(-(b1 - b0) // 256),), (256,), (seg, idx, sp[b0:b1], np.int64(b1 - b0),
                                                                                     np.uint64(below + b0), rsum[g], csum[g]))
     del keysA, posA, keysB, posB

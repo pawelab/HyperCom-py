@@ -344,13 +344,16 @@ extern "C" __global__ void __launch_bounds__(WIDE_THREADS) screen_count32_l(CHUN
 #ifndef SMEM_B
 #define SMEM_B 49152
 #endif
-// Add one to bucket d's 16-bit counter (pairs in 32-bit words); an add that wraps it (it held 65535) took a carry into the next
-// counter (low half) or lost it (high half): the carry is taken back and the 65536 added to the bucket's global count
+// Add one to bucket d's 16-bit counter (pairs in 32-bit words), settled from the word before the add alone (the shared word is never
+// touched again, so a concurrent add never sees a passing value): an add that wraps the counter (it held 65535) gives the bucket's
+// global count 65536. A wrap of the low half also carried one into the high half, which the flush will add to bucket d + 1: its global
+// count gets one less (2^32 - 1, modulo 2^32), plus 65536 when that carry wrapped the high half too (it held 65535). The flush then
+// leaves every global count exact.
 __device__ __forceinline__ void hist16_add(unsigned *hist, unsigned *cg, unsigned d){
   const unsigned sh = (d & 1) << 4, old = atomicAdd(hist + (d >> 1), 1u << sh);
   if(((old >> sh) & 0xFFFFu) == 0xFFFFu){
-    if(sh == 0) atomicSub(hist + (d >> 1), 1u << 16);
     atomicAdd(cg + d, 65536u);
+    if(sh == 0) atomicAdd(cg + d + 1, (old >> 16) == 0xFFFFu ? 65535u : 0xFFFFFFFFu);
   }
 }
 extern "C" __global__ void __launch_bounds__(LANES * STR) screen_count_l(CHUNK_ARGS, SLICE_L_ARGS, unsigned *cnt){

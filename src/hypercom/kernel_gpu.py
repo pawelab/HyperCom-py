@@ -44,6 +44,11 @@ PERMUTE_BYTES = 33
 CELL_BITS = 20
 SCREEN_BATCH = 8
 STATS = {"recount": 0, "big_buckets": 0}
+BOUND_NAMES = ("sender_lo", "sender_hi", "receiver_lo", "receiver_hi")
+ISSUES = "https://github.com/pawelab/HyperCom-py/issues"
+OUT_OF_MEMORY = ("the GPU has too little free memory for these grids; run with backend='cpu', or with a smaller memory_gb (memory mode "
+                 "needs less), or split the cells into more samples (this changes the results: cells are compared only within their "
+                 "sample)")
 PT = 256
 PCOLS = 8
 PCAP = PT * PCOLS
@@ -51,6 +56,11 @@ SCREEN_BYTES = 3
 BUCKET_BYTES = 25
 
 CUDA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cuda")
+
+
+def internal_error(what):
+    """The error of an unexpected state in the GPU kernels (what: a few words), for users to report"""
+    return RuntimeError(f"internal error in the GPU kernels ({what}); please report at {ISSUES}, or run with backend='cpu'")
 
 
 def read_cuda(name):
@@ -65,7 +75,6 @@ SOURCE = read_cuda("grid.cuh")
 RANK_SOURCE = read_cuda("rank.cuh")
 CAP0 = 256 * 16
 CAP1 = 512 * 16
-IDX_BITS = 14
 _rank_module = None
 
 
@@ -73,7 +82,6 @@ def rank_module():
     """The CUB block-sort kernels of bucket ranking, compiled with CuPy's CCCL headers, and their shared memory bytes"""
     global _rank_module
     if _rank_module is None:
-        import os
         inc = os.path.join(os.path.dirname(cp.__file__), "_core", "include", "cupy", "_cccl")
         mod = cp.RawModule(code=RANK_SOURCE, options=("--std=c++17", "-I" + os.path.join(inc, "cub"), "-I" + os.path.join(inc, "libcudacxx"),
                                                       "-I" + inc, "-I" + CUDA_DIR))
@@ -91,14 +99,13 @@ _device = {}
 
 
 def device():
-    """The card's compute capability (major x 10 + minor), multiprocessors, L2 bytes and the shared memory a block may opt in to
-    (HYPERCOM_GPU_SMEM sets it lower, for tests)"""
+    """The card's compute capability (major x 10 + minor), multiprocessors, L2 bytes, the shared memory a block may opt in to and its
+    FP32 to FP64 speed ratio"""
     if not _device:
         d = cp.cuda.Device()
         a = d.attributes
         _device.update(cc=int(d.compute_capability), sms=a["MultiProcessorCount"], l2=a.get("L2CacheSize", 0),
-                       smem=int(os.environ.get("HYPERCOM_GPU_SMEM", 0)) or a["MaxSharedMemoryPerBlockOptin"],
-                       fp64=a.get("SingleToDoublePrecisionPerfRatio", 64))
+                       smem=a["MaxSharedMemoryPerBlockOptin"], fp64=a.get("SingleToDoublePrecisionPerfRatio", 64))
     return _device
 
 
@@ -106,27 +113,21 @@ FP64_FAST = 4
 
 
 def div_option():
-    """The keys' division: the GPU's own (-DINTDIV=0) on cards with FP64 at least 1/FP64_FAST of FP32 (A100, H100: 1/2; measured on
-    an A100: count sweep -51%), integer division otherwise (RTX cards: 1/64, where it is faster); the same bits either way.
-    HYPERCOM_GPU_DIV=fp64 or int forces one"""
-    forced = os.environ.get("HYPERCOM_GPU_DIV", "")
-    fp64 = forced == "fp64" or (forced != "int" and device()["fp64"] <= FP64_FAST)
-
-    return "-DINTDIV=0" if fp64 else "-DINTDIV=1"
+    """The keys' division: the GPU's own (-DINTDIV=0) on cards with FP64 at least 1/FP64_FAST of FP32 (data-centre cards), integer
+    division otherwise (where it is faster); the same bits either way"""
+    return "-DINTDIV=0" if device()["fp64"] <= FP64_FAST else "-DINTDIV=1"
 
 
 def table_bytes(full):
-    """Bytes of a shared-memory bucket table: whole 32 KB steps of a block's shared memory (96 KB of the RTX 5070 Ti's 99 KB, as
-    tuned; 160 KB on an A100, 224 KB on an H100), at most full (every bucket)"""
+    """Bytes of a shared-memory bucket table: whole 32 KB steps of a block's shared memory, at most full (every bucket)"""
     return min(full, device()["smem"] // SMEM_STEP * SMEM_STEP)
 
 
 def nvrtc_options(*extra):
     """NVRTC options of the grid kernels: C++17, the vendored headers (keys.h) on the include path, the buckets of the shared-memory
-    tables (count_smem's and screen5's 16-bit pairs, screen4's 32-bit counters)"""
-    tables = ("-DSMEM_B=%d" % (table_bytes(2 * BUCKETS) // 2), "-DS4_SMB=%d" % (table_bytes(4 * BUCKETS) // 4),
-              "-DS5_SMB=%d" % (table_bytes(2 * BUCKETS) // 2))
-    return ("--std=c++17", "-I" + CUDA_DIR) + tables + tuple(extra)
+    tables (16-bit counters in pairs: count_smem, screen_count; 32-bit counters: screen_count32)"""
+    tables = (f"-DSMEM_B={table_bytes(2 * BUCKETS) // 2}", f"-DSMEM_B32={table_bytes(4 * BUCKETS) // 4}")
+    return ("--std=c++17", "-I" + CUDA_DIR, *tables, *extra)
 
 
 _module = None
@@ -151,26 +152,29 @@ def gpu_available():
 
 def memory_mode_on_card(sizes):
     """Whether memory mode's tiles fit on the GPU where exact mode's F blocks do not (as kernel_sweep.Store keeps them): exact mode
-    then streams F over PCIe for every pass, memory mode scores from the card (A100 80 GB, 100k one sample: 57.4 min exact, 24.6 min
-    memory mode; order, p-values and calls the same). HYPERCOM_GPU_MEMORY_MODE=0 keeps exact mode"""
+    then streams F from host memory for every pass, memory mode scores from the card, several times faster (order, p-values and calls
+    the same). HYPERCOM_GPU_MEMORY_MODE=0 keeps exact mode"""
     if os.environ.get("HYPERCOM_GPU_MEMORY_MODE", "") == "0":
         return False
+    from hypercom import f2
     from hypercom import kernel_sweep
     sizes = np.asarray(sizes, dtype=np.int64)
-    tiles = -(-sizes // 8)
+    tiles = -(-sizes // f2.TILE)
     f_bytes = 8 * int((sizes ** 2).sum())
-    lam_bytes = 384 * int((tiles * (tiles + 1) // 2).sum())
+    lam_bytes = f2.TILE_BYTES * int((tiles * (tiles + 1) // 2).sum())
     room = gpu_budget() - kernel_sweep.RESERVE - 4 * kernel_sweep.chunk_bytes()
 
     return f_bytes > room and lam_bytes <= room
 
 
 def gpu_budget():
+    """Bytes the GPU can still give this process: its free memory and the free blocks of CuPy's pool, within MEMORY_FRACTION of the
+    card (the pool's limit) less what the pool already holds in use"""
     free, total = cp.cuda.runtime.memGetInfo()
     pool = cp.get_default_memory_pool()
     pool.set_limit(fraction=MEMORY_FRACTION)
 
-    return int(min(free + pool.free_bytes(), MEMORY_FRACTION * total))
+    return int(min(free + pool.free_bytes(), MEMORY_FRACTION * total - pool.used_bytes()))
 
 
 UPLOAD_CHUNK = 32 << 20
@@ -258,9 +262,7 @@ class GpuLayout:
             if layout.lam.gpu_words is not None:
                 self.lam = layout.lam.gpu_words
             else:
-                raw = layout.lam.bytes
-                raw = raw[:len(raw) - 1] if len(raw) % 2 else raw
-                self.lam = upload(raw.view(np.uint16))
+                self.lam = upload(layout.lam.bytes.view(np.uint16))
             self.toff = cp.asarray(layout.lam.toff.astype(np.int64))
         else:
             self.lam = cp.zeros(1, dtype=cp.uint16)
@@ -296,6 +298,33 @@ def key_args(g, a, b, net, c1, c2, sgn):
     none_i = cp.zeros(1, dtype=cp.int64)
     return (np.int32(g.mode), g.F, g.lam, g.toff, a if a is not None else none_f, b if b is not None else none_f, np.int32(net),
             c1 if c1 is not None else none_i, c2 if c2 is not None else none_i, np.int64(sgn))
+
+
+def grid_key_args(layout, g, A, B, lig, rec, key_parts=None):
+    """kargs(k): the key arguments of grid k (key_args): its column of A and row of B on the GPU (ones for the network grid, lig[k]
+    < 0), or in memory mode its per-cell key parts from key_parts(net, a, b) (f2.grid_keys) and the sign"""
+    n = layout.n
+    At = np.ascontiguousarray(A.T)
+    Bc = np.ascontiguousarray(B)
+    At_gpu = cp.asarray(At)
+    Bc_gpu = cp.asarray(Bc)
+    ones = cp.ones(n)
+
+    def kargs(k):
+        net = bool(lig[k] < 0)
+        if layout.lam is None:
+            return key_args(g, ones if net else At_gpu[lig[k]], ones if net else Bc_gpu[rec[k]], net, None, None, 1)
+        c1, c2 = key_parts(net, np.ones(n) if net else At[lig[k]], np.ones(n) if net else Bc[rec[k]])
+        return key_args(g, None, None, False, cp.asarray(c1), cp.asarray(c2), -1 if net else 1)
+
+    return kargs
+
+
+def cpu_fallback(layout, need, what):
+    """Say (when the run is verbose) that a layout's grids need more GPU memory than is free, so they are what ("scored",
+    "screened") on the CPU"""
+    if layout.verbose:
+        print(f"  grids of {layout.total} entries need ~{need / 2**30:.1f} GiB on the GPU, more than available: {what} on the CPU")
 
 
 def resident_bytes(layout):
@@ -410,7 +439,7 @@ def table_batches(layout, g, kargs, G, threads):
 
     def sample(batch, buf):
         kas[buf] = [kargs(k) for k in batch]
-        for p, k in enumerate(batch):
+        for p in range(len(batch)):
             mod.get_function("sample_keys")((-(-ns // 256),), (256,), kas[buf][p] + (g.sizes, g.starts, g.offsets, sfirst_gpu, nbl,
                                                                                   np.int64(step), np.int64(ns), skeys[p]))
         skeys[:len(batch)].get(out=hkeys[buf][:len(batch)])
@@ -585,14 +614,7 @@ def rank_sums_gpu(layout, A, B, lig, rec, permute=True, method=None, threads=16)
     G = len(lig)
     sums = [np.zeros((G, layout.n), dtype=np.int64) for _ in range(4)]
     K = np.zeros(G, dtype=np.int64)
-    At = cp.asarray(np.ascontiguousarray(A.T))
-    Bc = cp.asarray(np.ascontiguousarray(B))
-    ones = cp.ones(layout.n)
-
-    def kargs(k):
-        net = bool(lig[k] < 0)
-        return key_args(g, ones if net else At[lig[k]], ones if net else Bc[rec[k]], net, None, None, 1)
-
+    kargs = grid_key_args(layout, g, A, B, lig, rec)
     if (method or rank_method(layout)) == "bucket":
         w = BucketWork(layout)
         for batch, par, cb_gpu, cs_gpu, kas in table_batches(layout, g, kargs, G, threads):
@@ -608,10 +630,8 @@ def rank_sums_gpu(layout, A, B, lig, rec, permute=True, method=None, threads=16)
 
 
 def rank_method(layout):
-    """Bucket ranking below 2^32 entries (32-bit starts and positions) when its buffers fit, else the global sort; HYPERCOM_GPU_RANK
-    = "sort" forces the sort"""
-    import os
-    if os.environ.get("HYPERCOM_GPU_RANK", "") == "sort" or layout.total >= 2 ** 32:
+    """Bucket ranking below 2^32 entries (32-bit starts and positions) when its buffers fit, else the global sort"""
+    if layout.total >= 2 ** 32:
         return "sort"
     return "bucket" if fits(layout, BUCKET_BYTES)[0] else "sort"
 
@@ -660,9 +680,8 @@ def score_grids_gpu(layout, A, B, lig, rec, threads, key_parts=None, order=None)
         from hypercom import kernel_sweep
         return kernel_sweep.score_grids(layout, A, B, lig, rec, threads, order)
     ok, need = fits(layout, SEARCH_BYTES)
-    permute = fits(layout, PERMUTE_BYTES)[0]
     if not ok:
-        print(f"  grids of {layout.total} entries need ~{need / 2**30:.1f} GiB on the GPU, more than available: scoring on the CPU")
+        cpu_fallback(layout, need, "scoring")
         if layout.lam is not None:
             from hypercom import f2
             return in_order(f2.score_grids_lambda(layout, A, B, lig, rec, threads), order)
@@ -670,21 +689,8 @@ def score_grids_gpu(layout, A, B, lig, rec, threads, key_parts=None, order=None)
     g = gpu_layout(layout)
     G = len(lig)
     n = layout.n
-    sender = np.empty((n, G))
-    receiver = np.empty((n, G))
-    At = np.ascontiguousarray(A.T)
-    Bc = np.ascontiguousarray(B)
-    At_gpu = cp.asarray(At)
-    Bc_gpu = cp.asarray(Bc)
-    ones = cp.ones(n)
+    kargs = grid_key_args(layout, g, A, B, lig, rec, key_parts)
     if rank_method(layout) == "bucket" and G > 0:
-        def kargs(k):
-            net = bool(lig[k] < 0)
-            if layout.lam is None:
-                return key_args(g, ones if net else At_gpu[lig[k]], ones if net else Bc_gpu[rec[k]], net, None, None, 1)
-            c1, c2 = key_parts(net, np.ones(n) if net else At[lig[k]], np.ones(n) if net else Bc[rec[k]])
-            return key_args(g, None, None, False, cp.asarray(c1), cp.asarray(c2), -1 if net else 1)
-
         w = BucketWork(layout)
         sums = cp.zeros((G, 4, n), dtype=cp.uint64)
         Ks = cp.zeros(G, dtype=cp.uint64)
@@ -699,14 +705,11 @@ def score_grids_gpu(layout, A, B, lig, rec, threads, key_parts=None, order=None)
             sums[k].fill(0)
             bucket_rank_grid(layout, g, w, *kept[k], sums[k], Ks[k:k + 1])
         return tuple(finish(layout, "finish_scores", (sums, Ks), 2, G, order))
+    permute = fits(layout, PERMUTE_BYTES)[0]
+    sender = np.empty((n, G))
+    receiver = np.empty((n, G))
     for k in range(G):
-        net = bool(lig[k] < 0)
-        if layout.lam is None:
-            ka = key_args(g, ones if net else At_gpu[lig[k]], ones if net else Bc_gpu[rec[k]], net, None, None, 1)
-        else:
-            c1, c2 = key_parts(net, np.ones(n) if net else At[lig[k]], np.ones(n) if net else Bc[rec[k]])
-            ka = key_args(g, None, None, False, cp.asarray(c1), cp.asarray(c2), -1 if net else 1)
-        rs, rc, cs, cc, K = rank_grid_gpu(layout, g, ka, permute)
+        rs, rc, cs, cc, K = rank_grid_gpu(layout, g, kargs(k), permute)
         denom = np.float64(K - 1)
         sender[:, k] = kernel_cpu.rank_mean(rs, rc, denom)
         receiver[:, k] = kernel_cpu.rank_mean(cs, cc, denom)
@@ -723,7 +726,6 @@ def screen_grids_gpu(layout, A, B, lig, rec, threads, key_parts=None, order=None
     each bucket's two bounds packed in one word, and the bound sums from the ids (bound_ids). The integer sums stay on the GPU until
     the end.
     """
-    names = ["sender_lo", "sender_hi", "receiver_lo", "receiver_hi"]
     if sweeps(layout, SCREEN_BYTES):
         if layout.lam is not None:
             from hypercom import f2
@@ -732,7 +734,7 @@ def screen_grids_gpu(layout, A, B, lig, rec, threads, key_parts=None, order=None
         return kernel_sweep.screen_grids(layout, A, B, lig, rec, threads, order)
     ok, need = fits(layout, SCREEN_BYTES)
     if not ok:
-        print(f"  grids of {layout.total} entries need ~{need / 2**30:.1f} GiB on the GPU, more than available: screening on the CPU")
+        cpu_fallback(layout, need, "screening")
         if layout.lam is not None:
             from hypercom import f2
             return in_order(f2.screen_lambda(layout, A, B, lig, rec, threads), order)
@@ -745,13 +747,10 @@ def screen_grids_gpu(layout, A, B, lig, rec, threads, key_parts=None, order=None
     G = len(lig)
     n = layout.n
     if G == 0:
-        return {nm: np.empty((n, 0)) for nm in names}
+        return {nm: np.empty((n, 0)) for nm in BOUND_NAMES}
     small = layout.total < 2 ** 32
-    At = np.ascontiguousarray(A.T)
-    Bc = np.ascontiguousarray(B)
-    At_gpu = cp.asarray(At)
-    Bc_gpu = cp.asarray(Bc)
-    cnt = cp.empty(buckets.IDS_MAX + 2, dtype=cp.uint32 if small else cp.uint64)
+    kargs = grid_key_args(layout, g, A, B, lig, rec, key_parts)
+    cnt =cp.empty(buckets.IDS_MAX + 2, dtype=cp.uint32 if small else cp.uint64)
     start = cp.empty(buckets.IDS_MAX + 3, dtype=cp.uint64)
     start2 = cp.empty(buckets.IDS_MAX + 2, dtype=cp.uint64)
     rows = cp.zeros((G, 3, n), dtype=cp.uint64)
@@ -763,12 +762,6 @@ def screen_grids_gpu(layout, A, B, lig, rec, threads, key_parts=None, order=None
     start32 = cp.empty(buckets.IDS_MAX + 3, dtype=cp.uint32)
     bound_ids = mod.get_function("bound_ids")
     bound_ids.preferred_shared_memory_carveout = 0
-
-    def kargs(k):
-        if layout.lam is None:
-            return key_args(g, At_gpu[lig[k]], Bc_gpu[rec[k]], False, None, None, 1)
-        c1, c2 = key_parts(False, At[lig[k]], Bc[rec[k]])
-        return key_args(g, None, None, False, cp.asarray(c1), cp.asarray(c2), 1)
 
     def screen(grids, global_count):
         for batch, par, cb_gpu, cs_gpu, kas in table_batches(layout, g, lambda i: kargs(grids[i]), len(grids), threads):
@@ -803,8 +796,8 @@ def screen_grids_gpu(layout, A, B, lig, rec, threads, key_parts=None, order=None
             rows[bad] = 0
             col3[bad] = 0
             screen([int(k) for k in bad], True)
-    return dict(zip(names, finish(layout, "finish_bounds", (rows, col3, total, cp.asarray(layout.sizes), cp.asarray(layout.row_sample)), 4,
-                                  G, order)))
+    return dict(zip(BOUND_NAMES, finish(layout, "finish_bounds", (rows, col3, total, cp.asarray(layout.sizes), cp.asarray(layout.row_sample)), 4,
+                                  G, order), strict=True))
 
 
 def in_order(res, order):

@@ -2,9 +2,7 @@
 // keys of the grid entries (keys.h, shared with the CPU kernels), screening bounds and exact / memory-mode rank sums by bucket ranking,
 // with the global-sort path for grids of 2^32 entries or more. The same integer sums as the CPU kernels: hypercom-py's tests compare
 // them bit for bit. Launch geometry and the Python side: hypercom-py's kernel_gpu.py.
-#include "hypercom/keys.h"
-typedef unsigned long long u64;
-typedef long long i64;
+#include "hypercom/gpu/common.cuh"
 #define TR 256
 #define TC 32
 
@@ -15,25 +13,11 @@ __device__ __forceinline__ i64 lam_value(const unsigned short *lam, i64 t0, i64 
   return (i64) p[0] | ((i64) p[1] << 16) | ((i64) p[2] << 32);
 }
 
-#ifndef INTDIV
-#define INTDIV 1
-#endif
-// RN(RN(a b) / f) as bits: the integer division when both are normal, else the FP64 one
-__device__ __forceinline__ u64 quot_bits(double a, double b, double f){
-  const double x = __dmul_rn(a, b);
-#if INTDIV
-  const u64 bx = (u64) __double_as_longlong(x), bf = (u64) __double_as_longlong(f);
-  u64 q;
-  if(hc::normal_bits(bx) && hc::normal_bits(bf) && hc::div_bits(bx, bf, &q)) return q;
-#endif
-  return (u64) __double_as_longlong(__ddiv_rn(x, f));
-}
-
 // The key of entry (ii, jj) of a block, 0 if skipped: from Q = (a b) / F (mode 0) or from Lambda's tiles (mode 1)
 __device__ __forceinline__ u64 entry_key(int mode, const double *F, const unsigned short *lam, i64 off, i64 t0, i64 s, i64 st, i64 ii,
                                          i64 jj, const double *a, const double *b, int net, const i64 *c1, const i64 *c2, i64 sgn){
   if(ii == jj) return 0ULL;
-  if(mode == 1) return ((u64) (c1[st + ii] + c2[st + jj] + sgn * lam_value(lam, t0, ii, jj))) ^ 0x8000000000000000ULL;
+  if(mode == 1) return ((u64) (c1[st + ii] + c2[st + jj] + sgn * lam_value(lam, t0, ii, jj))) ^ KEY_SIGN;
   const double f = F[off + jj * s + ii];
   const u64 u = net ? (u64) __double_as_longlong(f) : quot_bits(a[st + ii], b[st + jj], f);
   return zero_or_nan(u) ? 0ULL : flip_key(u);
@@ -54,8 +38,6 @@ extern "C" __global__ void write_keys(KEY_ARGS, TILE_ARGS, u64 *keys){
   if(!in) return;
   for(i64 c = cb; c < ce; ++c) keys[off + c * s + r] = KEY(c);
 }
-
-__device__ __forceinline__ u64 warp_sum(u64 v);
 
 // write_keys, and each row's and column's valid entries counted (rows per thread; columns per warp, then per tile in shared memory)
 extern "C" __global__ void write_keys_counts(KEY_ARGS, TILE_ARGS, u64 *keys, u64 *row_cnt, u64 *col_cnt){
@@ -122,11 +104,6 @@ __device__ __forceinline__ i64 lower_bound(const u64 *sorted, i64 total, const u
     else y = m;
   }
   return x;
-}
-
-__device__ __forceinline__ u64 warp_sum(u64 v){
-  for(int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, o);
-  return v;
 }
 
 extern "C" __global__ void rank_sums(KEY_ARGS, TILE_ARGS, const u64 *sorted, i64 total, const u64 *fences, i64 nf, i64 W, i64 z,
@@ -205,15 +182,6 @@ extern "C" __global__ void sorted_sums(const u64 *sorted, const u64 *idx, i64 to
   }
   atomicAdd(row_sum + st + ii, rank);
   atomicAdd(col_sum + st + jj, rank);
-}
-
-// The bucket of key (keys.h's bucket_of, as the CPU's screening finds it) in the table of cell_base / cell_shift
-__device__ __forceinline__ i64 locate(u64 key, u64 lo, i64 cshift, u64 mask, i64 ncoarse, const u64 *cell_base, const u64 *cell_shift,
-                                      i64 nb){
-  return (i64) hc::bucket_of(key, lo, (int) cshift, mask, (u64) ncoarse, (u64) nb, [&](u64 c, u64 &base, u64 &shift){
-    base = cell_base[c];
-    shift = cell_shift[c];
-  });
 }
 
 #define BUCKET_ARGS u64 lo, i64 cshift, u64 mask, i64 ncoarse, const u64 *cell_base, const u64 *cell_shift, i64 nb
@@ -658,14 +626,6 @@ extern "C" __global__ void bound_sums(KEY_ARGS, TILE_ARGS, BUCKET_ARGS, const u6
 // 32 consecutive cells j of one row i, read 32 neighbouring doubles. Pass 0 (rows i, lanes j) keeps fixlog52(f_ij) at the entry's
 // tile slot; pass 1 (rows j, lanes i) adds fixlog52(f_ji), keeps Lambda and the block's least and largest; lambda_write stores the
 // 6-byte offsets from the block's base. The base (least - MARGIN, not the core's libm estimate) moves no key: a key adds the base back.
-#define LAM_UNSET ((i64) 0x8000000000000000LL)
-
-__device__ __forceinline__ u64 exact_div_bits(double x, double y){
-  const u64 bx = (u64) __double_as_longlong(x), by = (u64) __double_as_longlong(y);
-  u64 q;
-  if(hc::normal_bits(bx) && hc::normal_bits(by) && hc::div_bits(bx, by, &q)) return q;
-  return (u64) __double_as_longlong(__ddiv_rn(x, y));
-}
 
 extern "C" __global__ void __launch_bounds__(256) lambda_pass(int pass, const int *cell, i64 s, i64 toff6, const i64 *nptr,
                                                               const int *nedge, const double *ny, const double *Zen, i64 N, const double *Dn,
@@ -683,7 +643,7 @@ extern "C" __global__ void __launch_bounds__(256) lambda_pass(int pass, const in
   }
   if(!want) return;
   const double F = __dmul_rn(rc, acc);
-  const double f = __longlong_as_double((long long) exact_div_bits(F, Dn[other]));
+  const double f = __longlong_as_double((long long) div_bits_rn(F, Dn[other]));
   if(!(f > 0) || !(f < 1.0 / 0.0)){
     atomicAdd(bad, 1u);
     return;
@@ -737,7 +697,7 @@ extern "C" __global__ void __launch_bounds__(256) fill_blocks(const int *cell, i
       double acc = 0.0;
       for(i64 k = nptr[mi]; k < nptr[mi + 1]; ++k) acc = __dadd_rn(acc, __dmul_rn(ny[k], Zen[(i64) nedge[k] * N + mj]));
       f = __dmul_rn(rc, acc);
-      if(mi == mj) f = __dadd_rn(f, __longlong_as_double((long long) exact_div_bits(__dmul_rn(r, rs[mj]), delta[mj])));
+      if(mi == mj) f = __dadd_rn(f, __longlong_as_double((long long) div_bits_rn(__dmul_rn(r, rs[mj]), delta[mj])));
     }
     tile[warp * 4 + q][lane] = f;
   }

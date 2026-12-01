@@ -24,6 +24,7 @@ class Kernel:
         self.need = need
         self.passes = MEMORY_PASSES
         self.lam = None
+        self.verbose = False
 
 
 def check_memory(memory_gb):
@@ -200,6 +201,7 @@ def choose_kernel(inf_mat, metadata, memory_gb=None, verbose=False, backend="cpu
         if card:
             kernel.type = "memory"
     kernel.need = need[kernel.type]
+    kernel.verbose = verbose
     if kernel.type == "memory":
         f2.check_connected(inf_mat, need["exact"])
     if verbose:

@@ -363,7 +363,7 @@ def test_memory_mode_on_card(fixture_steps, monkeypatch):
     lam_bytes = 384 * int((tiles * (tiles + 1) // 2).sum())
     assert lam_bytes < f_bytes
     monkeypatch.setattr(kernel_sweep, "RESERVE", 0)
-    monkeypatch.setenv("HYPERCOM_GPU_CHUNK", "0")
+    monkeypatch.setattr(kernel_sweep, "CHUNK_BYTES", 0)
     for budget, backend, want in [(lam_bytes, "gpu", "memory"), (lam_bytes, "auto", "memory"), (lam_bytes, "cpu", "exact"),
                                   (f_bytes, "gpu", "exact"), (lam_bytes - 1, "gpu", "exact")]:
         monkeypatch.setattr(kernel_gpu, "gpu_budget", lambda b=budget: b)
@@ -374,29 +374,25 @@ def test_memory_mode_on_card(fixture_steps, monkeypatch):
 
 
 @needs_gpu
-@pytest.mark.parametrize("pass_method", ["fine4", "brank", "fine3", "fine", "pool"])
 @pytest.mark.parametrize("host, chunk, pool", [("0", 0, 0), ("1", 0, 0), ("1p", 0, 0), ("1", 1 << 16, 1 << 14)])
-def test_gpu_sweep_vs_cpu(fixture_steps, memory_gb, monkeypatch, pass_method, host, chunk, pool):
-    """The sweep kernels (kernel_sweep: chunks on the GPU or in host memory, small chunks, a small pool so grids take several
-    ranking passes) give the CPU's scores and screening bounds bit for bit, exact and memory mode"""
+def test_gpu_sweep_vs_cpu(fixture_steps, memory_gb, monkeypatch, host, chunk, pool):
+    """The sweep kernels (kernel_sweep: chunks on the GPU, bucket ranking; or in pinned or ordinary host memory, memory mode's
+    fine-bucket passes; small chunks, a small pool so grids take several ranking passes) give the CPU's scores and screening bounds
+    bit for bit, exact and memory mode"""
     from hypercom import kernel_sweep
     from hypercom import screen
     inf_mat, meta = fixture_steps["inf_mat"], fixture_steps["metadata"]
     ligs, recs = ["Thbs1", "Tgfb1", "Tgfb1"], ["Sdc4", "Tgfbr1", "Tgfbr2"]
     for mem in (None, memory_gb):
-        monkeypatch.delenv("HYPERCOM_GPU_SWEEP", raising=False)
+        monkeypatch.setattr(kernel_sweep, "_SWEEP", False)
         lay_cpu = score.make_layout(inf_mat, meta, 2, kernel.choose_kernel(inf_mat, meta, mem), "cpu")
         want = score.score_grids(inf_mat, lay_cpu, ligs + [None], recs + [None], 2, "cpu")
         want_b = screen.screen_grids(inf_mat, lay_cpu, ligs, recs, 2, "cpu")
-        monkeypatch.setenv("HYPERCOM_GPU_SWEEP", "1")
-        monkeypatch.setenv("HYPERCOM_GPU_SWEEP_HOST", host[0])
-        monkeypatch.setenv("HYPERCOM_GPU_PAGEABLE", "1" if host == "1p" else "")
-        monkeypatch.setenv("HYPERCOM_GPU_PASS", pass_method)
-        for name, v in (("HYPERCOM_GPU_CHUNK", chunk), ("HYPERCOM_GPU_POOL", pool)):
-            if v:
-                monkeypatch.setenv(name, str(v))
-            else:
-                monkeypatch.delenv(name, raising=False)
+        monkeypatch.setattr(kernel_sweep, "_SWEEP", True)
+        monkeypatch.setattr(kernel_sweep, "_HOST", host != "0")
+        monkeypatch.setattr(kernel_sweep, "_PAGEABLE", host == "1p")
+        monkeypatch.setattr(kernel_sweep, "CHUNK_BYTES", chunk or kernel_sweep.CHUNK_BYTES)
+        monkeypatch.setattr(kernel_sweep, "_POOL", pool)
         lay = score.make_layout(inf_mat, meta, 2, kernel.choose_kernel(inf_mat, meta, mem), "gpu")
         got = score.score_grids(inf_mat, lay, ligs + [None], recs + [None], 2, "gpu")
         got_b = screen.screen_grids(inf_mat, lay, ligs, recs, 2, "gpu")

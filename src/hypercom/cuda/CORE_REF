@@ -1,5 +1,6 @@
-commit 771b73131bcbb9251fcd56799be620509d9b3980
+commit 79e416c0daf5d052497bc5eecf88fb721af84ccd
 hypercom/keys.h bd70e13430c864c3f22e5e02e7b2262b
-hypercom/gpu/grid.cuh 24cb3d98d96ad14978e4587f40ce43a3
-hypercom/gpu/rank.cuh 05938c0f8514bed39beb6367851223ce
-hypercom/gpu/sweep.cuh de5bf1271b9475ef28c0f89bc38e74e9
+hypercom/gpu/common.cuh 98fe951d5dc214275c7b57f91592a1e6
+hypercom/gpu/grid.cuh 924fba7fe68dd89cecbf2f8af4defaf6
+hypercom/gpu/rank.cuh 41e6ee30bae48168a096096b9d2d910e
+hypercom/gpu/sweep.cuh 5ac4fe1ed6c30c3c4a089e5ef9951038

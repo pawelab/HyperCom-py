@@ -39,6 +39,7 @@ class GridLayout:
         self.inf_mat = None
         self.sweep = None
         self.use_sweep = False
+        self.verbose = False
 
     @property
     def blocks(self):
@@ -117,6 +118,7 @@ def make_layout(inf_mat, metadata, threads=1, kern=None, backend="cpu"):
     """
     layout = grid_cells(inf_mat, metadata)
     layout.inf_mat = inf_mat
+    layout.verbose = kern is not None and kern.verbose
     sweep = gpu_for(backend, layout) and gpu_sweeps(inf_mat, layout, "lambda" if kern is not None and kern.type == "memory" else "blocks")
     if kern is not None and kern.type == "memory":
         from hypercom import f2
@@ -338,7 +340,7 @@ def gpu_builds(inf_mat, layout, what):
 def gpu_sweeps(inf_mat, layout, what):
     """Whether the GPU scores the layout's grids by sweeps of chunks (kernel_sweep) instead of holding F's blocks or Λ's tiles whole:
     a factored influence matrix whose layout the whole-grid kernels cannot hold (a sample above 65535 cells, 2^32 entries or more, or
-    too little GPU memory), or HYPERCOM_GPU_SWEEP=1"""
+    too little GPU memory), or kernel_sweep._SWEEP (set by tests)"""
     from hypercom import influence
     from hypercom import kernel_gpu
     from hypercom import kernel_sweep

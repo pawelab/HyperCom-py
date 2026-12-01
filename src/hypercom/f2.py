@@ -147,6 +147,23 @@ def lambda_shell(inf_mat, layout, p=KEY_BITS):
 LAMBDA_MARGIN = 1 << 20
 
 
+def gpu_lambda_base(mm, bad):
+    """The base of a block's (or chunk's) tiles made on the GPU: its least entry less LAMBDA_MARGIN, which moves no key (mm: a GPU
+    array of its least and largest entries; bad: the GPU's count of entries of influence 0)"""
+    if int(bad.get()[0]):
+        raise ValueError("memory mode: cells of one sample are not connected in the hypergraph (influence 0), which memory mode cannot "
+                         "score; give more memory with memory_gb so the exact kernels are used")
+    lo, hi = (int(x) for x in mm.get())
+    if lo > hi:
+        lo = hi = 0
+    base = lo - LAMBDA_MARGIN
+    if (hi + LAMBDA_MARGIN - base) >> 48:
+        raise ValueError("memory mode: the influence values of a sample span too wide a range for its keys; give more memory with "
+                         "memory_gb so the exact kernels are used")
+
+    return base
+
+
 def lambda_blocks_gpu(inf_mat, layout, p=KEY_BITS):
     """Make memory mode's tiles on the GPU
 
@@ -166,7 +183,7 @@ def lambda_blocks_gpu(inf_mat, layout, p=KEY_BITS):
     from hypercom import kernel_gpu
     kernel.check_cell_pairs(layout.sizes)
     if int(np.max(layout.sizes)) > 65535:
-        raise ValueError("lambda_blocks_gpu: samples of more than 65535 cells")
+        raise kernel_gpu.internal_error("a sample of more than 65535 cells for tiles made whole")
     cell = np.ascontiguousarray(layout.node_idx, dtype=np.int32)
     toff = np.zeros(len(layout.sizes))
     total = _core.lambda_layout(cell, layout.sample_ids, len(inf_mat.nodes), toff)
@@ -193,22 +210,13 @@ def lambda_blocks_gpu(inf_mat, layout, p=KEY_BITS):
         for ps in (0, 1):
             mod.get_function("lambda_pass")(grid, (256,), (np.int32(ps), cell_b, np.int64(s), np.int64(toff[b] // 6), nptr, nedge, nyg, Zen,
                                                           np.int64(N), Dn, np.float64(rc), np.int32(sh), lam, mm, bad))
-        if int(bad.get()[0]):
-            raise ValueError("memory mode: cells of one sample are not connected in the hypergraph (influence 0); use the exact kernels "
-                             "(give more memory)")
-        lo, hi = (int(x) for x in mm.get())
-        if lo > hi:
-            lo = hi = 0
-        base[b] = lo - LAMBDA_MARGIN
-        if (hi + LAMBDA_MARGIN - base[b]) >> 48:
-            raise ValueError("memory mode: the influence values of a sample span too wide a range for its 48-bit keys; use the exact "
-                             "kernels (give more memory)")
+        base[b] = gpu_lambda_base(mm, bad)
         T = -(-s // TILE)
         n6 = TILE_BYTES * (T * (T + 1) // 2) // 6
         mod.get_function("lambda_write")((-(-n6 // 256),), (256,), (lam, np.int64(toff[b] // 6), np.int64(n6), np.int64(base[b]), words,
                                                                     wide))
     if int(wide.get()[0]):
-        raise RuntimeError("memory mode: an entry of lambda left its block's 48-bit range")
+        raise kernel_gpu.internal_error("an entry of Lambda outside its block's range")
     del lam
     cp.get_default_memory_pool().free_all_blocks()
 

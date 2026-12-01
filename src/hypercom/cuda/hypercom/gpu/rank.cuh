@@ -4,8 +4,7 @@
 #include <cub/block/block_discontinuity.cuh>
 #include <cub/block/block_scan.cuh>
 #include <cub/block/block_reduce.cuh>
-typedef unsigned long long u64;
-typedef long long i64;
+#include "hypercom/gpu/common.cuh"
 #define IDX_BITS 14
 
 struct KeyNe {
@@ -23,9 +22,6 @@ struct MaxOp {
 struct MaxU {
   __device__ __forceinline__ unsigned operator()(const unsigned &a, const unsigned &b) const { return a > b ? a : b; }
 };
-#ifndef COUNTED
-#define COUNTED 1
-#endif
 
 // A rank added to its entry's row and column: from its position in the layout's blocks (PAIR false: bpos as uint32), or from its
 // cell pair (PAIR true: bpos as uint64, row << 32 | column, the sweep kernels' ranking passes), plus rbase
@@ -227,7 +223,7 @@ extern "C" __global__ void __launch_bounds__(256) rank_buckets0(RANK_ARGS){
   extern __shared__ __align__(16) char smem[];
   if(blockIdx.x >= nl[0]) return;
   const unsigned d = list[blockIdx.x];
-  if(COUNTED && rank_counted<256, 16>(d, start, bkeys, bpos, sizes, starts, offsets, nblocks, row_sum, col_sum, wide, nwide, smem)) return;
+  if(rank_counted<256, 16>(d, start, bkeys, bpos, sizes, starts, offsets, nblocks, row_sum, col_sum, wide, nwide, smem)) return;
   __syncthreads();
   rank_bucket<256, 16>(list, nl, 0, start, bkeys, bpos, sizes, starts, offsets, nblocks, row_sum, col_sum, wide, nwide, smem);
 }
@@ -236,7 +232,7 @@ extern "C" __global__ void __launch_bounds__(512) rank_buckets1(RANK_ARGS){
   extern __shared__ __align__(16) char smem[];
   if(blockIdx.x >= nl[1]) return;
   const unsigned d = list[blockIdx.x];
-  if(COUNTED && rank_counted<512, 16>(d, start, bkeys, bpos, sizes, starts, offsets, nblocks, row_sum, col_sum, wide, nwide, smem)) return;
+  if(rank_counted<512, 16>(d, start, bkeys, bpos, sizes, starts, offsets, nblocks, row_sum, col_sum, wide, nwide, smem)) return;
   __syncthreads();
   rank_bucket<512, 16>(list, nl, 1, start, bkeys, bpos, sizes, starts, offsets, nblocks, row_sum, col_sum, wide, nwide, smem);
 }
@@ -250,7 +246,7 @@ extern "C" __global__ void __launch_bounds__(256) rank_pairs0(PAIR_ARGS){
   extern __shared__ __align__(16) char smem[];
   if(blockIdx.x >= nl[0]) return;
   const unsigned d = list[blockIdx.x];
-  if(COUNTED && rank_counted<256, 16, true>(d, start, bkeys, bpos, 0, 0, 0, 0, row_sum, col_sum, wide, nwide, smem, rbase)) return;
+  if(rank_counted<256, 16, true>(d, start, bkeys, bpos, 0, 0, 0, 0, row_sum, col_sum, wide, nwide, smem, rbase)) return;
   __syncthreads();
   rank_bucket<256, 16, true>(list, nl, 0, start, bkeys, bpos, 0, 0, 0, 0, row_sum, col_sum, wide, nwide, smem, rbase);
 }
@@ -259,7 +255,7 @@ extern "C" __global__ void __launch_bounds__(512) rank_pairs1(PAIR_ARGS){
   extern __shared__ __align__(16) char smem[];
   if(blockIdx.x >= nl[1]) return;
   const unsigned d = list[blockIdx.x];
-  if(COUNTED && rank_counted<512, 16, true>(d, start, bkeys, bpos, 0, 0, 0, 0, row_sum, col_sum, wide, nwide, smem, rbase)) return;
+  if(rank_counted<512, 16, true>(d, start, bkeys, bpos, 0, 0, 0, 0, row_sum, col_sum, wide, nwide, smem, rbase)) return;
   __syncthreads();
   rank_bucket<512, 16, true>(list, nl, 1, start, bkeys, bpos, 0, 0, 0, 0, row_sum, col_sum, wide, nwide, smem, rbase);
 }

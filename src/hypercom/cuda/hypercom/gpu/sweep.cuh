@@ -731,6 +731,202 @@ extern "C" __global__ void __launch_bounds__(S6_LANES * STR) screen6_bounds_l(CH
   }
 }
 
+// Exact-mode screening as screen5_count_l / screen6_bounds_l: one grid per CTA over slices, F read from the chunk's panel directly
+// (column-major, a warp reads 32 rows of one column), key = the order of (a[i] b[j]) / F[i, j] (F's bits for the network grid). An
+// exact key can be 0 (skipped: a or b zero, F zero or NaN), so the count also counts each grid's valid entries (valid[g], for the
+// caller's total check) and the bounds each row's valid and each column's skipped entries (the diagonal counts as skipped), as
+// bounds2_body does.
+#define SF_GRID_ARGS i64 reg0, i64 nreg, int k, int G, i64 n, const double *__restrict__ av, const double *__restrict__ bv, \
+                     const int *__restrict__ netv, const u64 *__restrict__ params, const unsigned *__restrict__ cellw
+
+__device__ __forceinline__ u64 fkey(int net, double a, double b, double f){
+  const u64 u = net ? (u64) __double_as_longlong(f) : sw_quot_bits(a, b, f);
+  return zero_or_nan(u) ? 0ULL : flip_key(u);
+}
+
+// The bucket of the exact key of (a, b, f) in table t, and whether that key is valid (ok; bucket 0 when not), mostly without the
+// division. fbucket_fast settles most entries: 0 = no valid key (a or b zero: the quotient is 0 or NaN for any F), 1 = d is the
+// exact key's bucket, 2 = not settled (the caller takes fbucket_exact, after its other entries, so a warp's lanes wait for the few
+// divisions of its busiest lane instead of one per entry that any lane needs). The network grid's key is F's bits (no division). For
+// positive normal a, b, f whose product a b (rounded, as fkey's) stays normal, the quotient from float arithmetic on
+// the significands' top 23 fraction bits (three truncations below 2^-23 each, the float product's rounding 2^-24, __fdividef's 2 ulp,
+// the double product's rounding 2^-53: relative error rho below 11 2^-24) gives, as the bits of a double (made with integers: no FP64
+// conversion), a key within rho 2^53 < 2^32.5 units of the exact key's (2^52 units per binade, counted in the lower one when the two
+// straddle a power of 2); when that quotient's exponent leaves the exact quotient normal and the buckets of key - FK_ERR and
+// key + FK_ERR (3 2^32) agree, the bucket table being monotone, that is the exact key's bucket. FKEY_FAST=0 settles only the zero and
+// network cases.
+#ifndef FKEY_FAST
+#define FKEY_FAST 1
+#endif
+#define FK_ERR (3ULL << 32)
+__device__ __forceinline__ int fbucket_fast(const LTab &t, int net, double a, double b, double f, unsigned &d){
+  const u64 ba = (u64) __double_as_longlong(a), bb = (u64) __double_as_longlong(b), bf = (u64) __double_as_longlong(f);
+  if(net){
+    if(zero_or_nan(bf)) return 0;
+    d = lt_locate(t, flip_key(bf));
+    return 1;
+  }
+  if((ba << 1) == 0 || (bb << 1) == 0) return 0;
+#if FKEY_FAST
+  const unsigned ea = (unsigned) (ba >> 52), eb = (unsigned) (bb >> 52), ef = (unsigned) (bf >> 52);
+  const int ex = (int) ea + (int) eb - 1023;
+  if(ea - 1u < 0x7FEu && eb - 1u < 0x7FEu && ef - 1u < 0x7FEu && ex >= 2 && ex <= 2044){
+    const float ma = __uint_as_float(0x3F800000u | ((unsigned) (ba >> 29) & 0x7FFFFFu));
+    const float mb = __uint_as_float(0x3F800000u | ((unsigned) (bb >> 29) & 0x7FFFFFu));
+    const float mf = __uint_as_float(0x3F800000u | ((unsigned) (bf >> 29) & 0x7FFFFFu));
+    const unsigned fy = __float_as_uint(__fdividef(__fmul_rn(ma, mb), mf));
+    const int eq = (int) (fy >> 23) + 896 + (int) ea + (int) eb - (int) ef - 1023;
+    if(eq >= 2 && eq <= 2045){
+      const u64 key = flip_key(((u64) eq << 52) | ((u64) (fy & 0x7FFFFFu) << 29));
+      const unsigned d0 = lt_locate(t, key - FK_ERR);
+      if(d0 == lt_locate(t, key + FK_ERR)){
+        d = d0;
+        return 1;
+      }
+    }
+  }
+#endif
+  return 2;
+}
+
+__device__ __forceinline__ bool fbucket_exact(const LTab &t, int net, double a, double b, double f, unsigned &d){
+  const u64 key = fkey(net, a, b, f);
+  if(!key) return false;
+  d = lt_locate(t, key);
+  return true;
+}
+
+extern "C" __global__ void __launch_bounds__(S5_LANES * STR) screen5_count_f(CHUNK_ARGS, SF_GRID_ARGS, unsigned *cnt, u64 *valid){
+  MAKE_CHUNK;
+  extern __shared__ unsigned hist[];
+  __shared__ unsigned nv;
+  const int g = blockIdx.x / k, part = blockIdx.x % k;
+  for(int q = threadIdx.x; q < S5_SMB / 2; q += blockDim.x) hist[q] = 0;
+  if(threadIdx.x == 0) nv = 0;
+  __syncthreads();
+  const LTab t = ltab(params, cellw, g);
+  unsigned *cg = cnt + (i64) g * MM_STRIDE;
+  const double *pa = av + g * n + ch.st, *pb = bv + g * n + ch.st;
+  const int net = netv[g];
+  const i64 end = reg0 + nreg;
+  const int lr = threadIdx.x / STR, il = threadIdx.x % STR;
+  unsigned mine = 0;
+  for(i64 r = reg0 + (i64) part * S5_LANES + lr; r < end; r += (i64) k * S5_LANES){
+    const i64 q0 = ch.r0[r], qc = ch.cc[r], i = q0 + il;
+    if(i >= ch.s) continue;
+    const double ai = pa[i];
+    const double *col = ch.F + (qc - ch.c0) * ch.s + i;
+    const int jn = (int) min((i64) STC, ch.c1 - qc);
+    for(int jl = 0; jl < jn; ++jl){
+      const i64 j = qc + jl;
+      if(i == j) continue;
+      unsigned d;
+      if(!fbucket_exact(t, net, ai, pb[j], col[(i64) jl * ch.s], d)) continue;
+      ++mine;
+      if(d < S5_SMB) hist16_add(hist, cg, d);
+      else atomicAdd(cg + d, 1u);
+    }
+  }
+  const unsigned w = __reduce_add_sync(0xFFFFFFFFu, mine);
+  if((threadIdx.x & 31) == 0 && w) atomicAdd(&nv, w);
+  __syncthreads();
+  if(threadIdx.x == 0 && nv) atomicAdd(valid + g, (u64) nv);
+  for(int q = threadIdx.x; q < S5_SMB / 2; q += blockDim.x){
+    const unsigned x = hist[q];
+    if(x & 0xFFFFu) atomicAdd(cg + 2 * q, x & 0xFFFFu);
+    if(x >> 16) atomicAdd(cg + 2 * q + 1, x >> 16);
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(S6_LANES * STR) screen6_bounds_f(CHUNK_ARGS, SF_GRID_ARGS, const u64 *__restrict__ sbase,
+                                                                              const unsigned *__restrict__ soff, u64 *rows, u64 *col3){
+  MAKE_CHUNK;
+  __shared__ u64 sd[S6_LANES][3 * STC];
+  const int g = blockIdx.x / k, part = blockIdx.x % k;
+  const LTab t = ltab(params, cellw, g);
+  const u64 *sb = sbase + (i64) g * (MM_STRIDE / 256 + 1);
+  const unsigned *so = soff + (i64) g * (MM_STRIDE + 1);
+  const double *pa = av + g * n + ch.st, *pb = bv + g * n + ch.st;
+  const int net = netv[g];
+  u64 *rg = rows + (i64) g * 3 * n, *cgp = col3 + (i64) g * 3 * n;
+  const i64 end = reg0 + nreg;
+  const int lr = threadIdx.x / STR, il = threadIdx.x % STR;
+  const unsigned lane = threadIdx.x & 31;
+  for(i64 rb = reg0 + (i64) part * S6_LANES; rb < end; rb += (i64) k * S6_LANES){
+    const i64 r = rb + lr;
+    const bool reg = r < end;
+    if(il < 3 * STC) sd[lr][il] = 0;
+    __syncthreads();
+    i64 q0 = 0, qc = 0, i = 0;
+    int jn = 0;
+    if(reg){
+      q0 = ch.r0[r];
+      qc = ch.cc[r];
+      i = q0 + il;
+      jn = (int) min((i64) STC, ch.c1 - qc);
+    }
+    const bool in = reg && i < ch.s;
+    const double ai = in ? pa[i] : 0.0;
+    const double *col = ch.F + (qc - ch.c0) * ch.s + i;
+    u64 dl = 0, dh = 0, dc = 0;
+    unsigned later = 0;
+    for(int jl = 0; jl < jn; ++jl){
+      const i64 j = qc + jl;
+      u64 l = 0, h = 0;
+      unsigned sk = 0;
+      if(in){
+        unsigned d = 0;
+        const int st = i == j ? 0 : fbucket_fast(t, net, ai, pb[j], col[(i64) jl * ch.s], d);
+        if(st == 1){
+          l = s_at(sb, so, d);
+          h = s_at(sb, so, d + 1);
+          ++dc;
+        } else if(st == 0){
+          sk = 1;
+        } else {
+          later |= 1u << jl;
+        }
+      }
+      dl += l;
+      dh += h;
+      const u64 wl = redux40(l), wh = redux40(h);
+      const unsigned ws = __reduce_add_sync(0xFFFFFFFFu, sk);
+      if(lane == 0){
+        if(wl) atomicAdd(&sd[lr][3 * jl], wl);
+        if(wh) atomicAdd(&sd[lr][3 * jl + 1], wh);
+        if(ws) atomicAdd(&sd[lr][3 * jl + 2], (u64) ws);
+      }
+    }
+    while(later){
+      const int jl = __ffs(later) - 1;
+      later &= later - 1;
+      unsigned d;
+      if(fbucket_exact(t, net, ai, pb[qc + jl], col[(i64) jl * ch.s], d)){
+        const u64 l = s_at(sb, so, d), h = s_at(sb, so, d + 1);
+        dl += l;
+        dh += h;
+        ++dc;
+        atomicAdd(&sd[lr][3 * jl], l);
+        atomicAdd(&sd[lr][3 * jl + 1], h);
+      } else {
+        atomicAdd(&sd[lr][3 * jl + 2], 1ULL);
+      }
+    }
+    __syncthreads();
+    if(il < 3 * STC){
+      const int jl = il / 3, kk = il % 3;
+      if(jl < jn && sd[lr][il]) atomicAdd(cgp + 3 * (ch.st + qc + jl) + kk, sd[lr][il]);
+    }
+    if(in && dc){
+      const i64 ci = ch.st + i;
+      atomicAdd(rg + ci, dl);
+      atomicAdd(rg + n + ci, dh);
+      atomicAdd(rg + 2 * n + ci, dc);
+    }
+    __syncthreads();
+  }
+}
+
 // The two-level starts of screen6_bounds_l from the 64-bit starts (G rows of MM_STRIDE + 1): sbase = every 256th start, soff = the
 // rest as 32-bit offsets; *wide counts offsets of 2^32 or more
 extern "C" __global__ void split_starts(const u64 *start, i64 G, u64 *sbase, unsigned *soff, unsigned *wide){
@@ -1695,6 +1891,81 @@ extern "C" __global__ void __launch_bounds__(S5_LANES * STR) brank_emit_l(CHUNK_
           }
         }
       }
+    }
+    __syncthreads();
+  }
+}
+
+// brank_emit_l for exact mode: F read from the chunk's panel, key = fkey; skipped keys (0) are never emitted (the count sweep left
+// them out of the run's buckets too)
+extern "C" __global__ void __launch_bounds__(S5_LANES * STR) brank_emit_f(CHUNK_ARGS, SF_GRID_ARGS, i64 a, i64 b, u64 *cursor, u64 *pkeys,
+                                                                          u64 *ppos){
+  MAKE_CHUNK;
+  __shared__ u64 wsum[S5_LANES * STR / 32], base;
+  const int part = blockIdx.x % k;
+  const LTab t = ltab(params, cellw, 0);
+  const double *pa = av + ch.st, *pb = bv + ch.st;
+  const int net = netv[0];
+  const i64 end = reg0 + nreg;
+  const int lr = threadIdx.x / STR, il = threadIdx.x % STR;
+  const unsigned lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  for(i64 rb = reg0 + (i64) part * S5_LANES; rb < end; rb += (i64) k * S5_LANES){
+    const i64 r = rb + lr;
+    i64 qc = 0, i = 0;
+    int jn = 0;
+    if(r < end){
+      qc = ch.cc[r];
+      i = ch.r0[r] + il;
+      jn = (int) min((i64) STC, ch.c1 - qc);
+    }
+    const bool in = r < end && i < ch.s;
+    const double ai = in ? pa[i] : 0.0;
+    const double *col = ch.F + (qc - ch.c0) * ch.s + i;
+    u64 mine = 0;
+    unsigned hit = 0;
+    if(in){
+      unsigned later = 0;
+      for(int jl = 0; jl < jn; ++jl){
+        const i64 j = qc + jl;
+        if(i == j) continue;
+        unsigned d = 0;
+        const int st = fbucket_fast(t, net, ai, pb[j], col[(i64) jl * ch.s], d);
+        if(st == 1 && (i64) d >= a && (i64) d < b) hit |= 1u << jl;
+        else if(st == 2) later |= 1u << jl;
+      }
+      while(later){
+        const int jl = __ffs(later) - 1;
+        later &= later - 1;
+        unsigned d;
+        if(fbucket_exact(t, net, ai, pb[qc + jl], col[(i64) jl * ch.s], d) && (i64) d >= a && (i64) d < b) hit |= 1u << jl;
+      }
+      mine = __popc(hit);
+    }
+    u64 x = mine;
+    for(int o = 1; o < 32; o <<= 1){
+      const u64 y = __shfl_up_sync(0xFFFFFFFFu, x, o);
+      if(lane >= (unsigned) o) x += y;
+    }
+    if(lane == 31) wsum[warp] = x;
+    __syncthreads();
+    if(threadIdx.x == 0){
+      u64 tot = 0;
+      for(int w = 0; w < S5_LANES * STR / 32; ++w){
+        const u64 c = wsum[w];
+        wsum[w] = tot;
+        tot += c;
+      }
+      base = tot ? atomicAdd(cursor, tot) : 0;
+    }
+    __syncthreads();
+    u64 p = base + wsum[warp] + x - mine;
+    while(hit){
+      const int jl = __ffs(hit) - 1;
+      hit &= hit - 1;
+      const i64 j = qc + jl;
+      pkeys[p] = fkey(net, ai, pb[j], col[(i64) jl * ch.s]);
+      ppos[p] = ((u64) (ch.st + i) << 32) | (u64) (ch.st + j);
+      ++p;
     }
     __syncthreads();
   }

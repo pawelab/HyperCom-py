@@ -48,7 +48,8 @@ def module():
     global _module
     if _module is None:
         div = "-DINTDIV=0" if os.environ.get("HYPERCOM_GPU_DIV", "") == "fp64" else "-DINTDIV=1"
-        _module = cp.RawModule(code=SOURCE, options=kernel_gpu.nvrtc_options(div))
+        fast = "-DFKEY_FAST=0" if os.environ.get("HYPERCOM_GPU_FKEY", "") == "exact" else "-DFKEY_FAST=1"
+        _module = cp.RawModule(code=SOURCE, options=kernel_gpu.nvrtc_options(div, fast))
         for name in ("sweep_count_l", "sweep_count_f", "sweep_bounds_l", "sweep_bounds_f", "sweep_emit_l", "sweep_emit_f"):
             _module.get_function(name).max_dynamic_shared_size_bytes = STR * STC * 8
     return _module
@@ -484,9 +485,11 @@ def slice_default():
 
 
 def launch_slices(store, name, G, args, smem=0, per_sm=1, threads=S4_THREADS):
-    """One-grid-per-CTA sweep kernel name (_l) over every chunk in slices of about SLICE_BYTES (regions in a row, so a slice stays in
-    the L2 cache while the batch's grids read it): G x k CTAs per slice, k CTAs per grid (at least per_sm CTAs per multiprocessor)"""
-    fn = module().get_function(name + "_l")
+    """One-grid-per-CTA sweep kernel name (_l or _f by the store) over every chunk in slices of about SLICE_BYTES (regions in a row,
+    so a slice stays in the L2 cache while the batch's grids read it): G x k CTAs per slice, k CTAs per grid (at least per_sm CTAs per
+    multiprocessor)"""
+    fn = module().get_function(name + ("_l" if store.lam else "_f"))
+    itemsize = store.data.dtype.itemsize
     if smem:
         fn.max_dynamic_shared_size_bytes = smem
     if smem == 0 and threads == 8 * STR:
@@ -497,7 +500,7 @@ def launch_slices(store, name, G, args, smem=0, per_sm=1, threads=S4_THREADS):
     def launch(ch, values):
         if not ch.nreg:
             return
-        per = max(1, int(slice_bytes * ch.nreg // max(1, 2 * ch.size)))
+        per = max(1, int(slice_bytes * ch.nreg // max(1, itemsize * ch.size)))
         for r0 in range(0, ch.nreg, per):
             fn((G * k,), (threads,), chunk_args(store, ch, values) + (np.int64(r0), np.int64(min(per, ch.nreg - r0)), np.int32(k)) + args,
                shared_mem=smem)
@@ -517,7 +520,11 @@ def screen_batch(store, batch, rows, col3, total):
     tick("s_setup")
     version = os.environ.get("HYPERCOM_GPU_SCREEN", "6")
     lam3 = store.lam and version in ("3", "4", "5", "6")
-    if lam3:
+    f6 = not store.lam and version in ("5", "6") and store.layout.total < 1 << 40
+    if f6:
+        gargs = (np.int32(Gb), np.int64(batch.n), batch.a, batch.b, batch.net, params, cellw)
+        launch_slices(store, "screen5_count", Gb, gargs + (cnt, valid), s5_smem(), 1, 8 * STR)
+    elif lam3:
         lay = store.layout
         if lay.total >= 1 << 40:
             raise ValueError("sweep screening: 2^40 or more within-sample entries")
@@ -552,6 +559,17 @@ def screen_batch(store, batch, rows, col3, total):
         launch_sweep(store, "sweep_count", batch, (c64, np.int32(0), dummy, dummy))
         cp.cumsum(c64, axis=1, out=start[:, 1:])
         del c64
+    if f6:
+        wide = cp.zeros(1, dtype=cp.uint32)
+        sbase = cp.empty((Gb, MM_STRIDE // 256 + 1), dtype=cp.uint64)
+        soff = cp.empty((Gb, MM_STRIDE + 1), dtype=cp.uint32)
+        module().get_function("split_starts")((-(-Gb * (MM_STRIDE + 1) // 256),), (256,), (start, np.int64(Gb), sbase, soff, wide))
+        if int(wide.get()[0]) == 0:
+            launch_slices(store, "screen6_bounds", Gb, gargs + (sbase, soff, rows, col3), 0, 1, 8 * STR)
+            total[...] = start[:, MM_STRIDE]
+            tick("s_bounds")
+            return
+        del sbase, soff
     S2 = cp.empty((Gb, MM_STRIDE, 2), dtype=cp.uint64)
     module().get_function("pair_starts")((-(-Gb * MM_STRIDE // 256),), (256,), (start, np.int64(Gb), S2))
     tick("s_pairs")
@@ -671,7 +689,19 @@ def score_grids(layout, A, B, lig, rec, threads, order=None):
         batch = GridBatch(store, layout, A, B, lig[b0:b1], rec[b0:b1], threads)
         method = os.environ.get("HYPERCOM_GPU_PASS", "auto")
         if method == "auto":
-            method = "brank" if store.resident else "fine4"
+            method = "brank" if store.resident or not store.lam else "fine4"
+        if not store.lam and method == "brank":
+            rsum = cp.zeros((Gb, n), dtype=cp.uint64)
+            csum = cp.zeros((Gb, n), dtype=cp.uint64)
+            rcnt = cp.zeros((Gb, n), dtype=cp.uint64)
+            ccnt = cp.zeros((Gb, n), dtype=cp.uint64)
+            Ks[b0:b1] = cp.asarray(rank_brank(store, batch, rsum, csum, rcnt, ccnt))
+            sums[b0:b1, 0] = rsum
+            sums[b0:b1, 1] = rcnt
+            sums[b0:b1, 2] = csum
+            sums[b0:b1, 3] = ccnt
+            del rsum, csum, rcnt, ccnt, batch
+            continue
         if store.lam and method in ("fine3", "fine4", "brank"):
             rsum = cp.zeros((Gb, n), dtype=cp.uint64)
             csum = cp.zeros((Gb, n), dtype=cp.uint64)
@@ -1129,11 +1159,12 @@ def chunk_table(start, nb, total):
     return chunks, nch[nsup:], total // kernel_gpu.PCAP + nsup
 
 
-def rank_brank(store, batch, rsum, csum):
-    """Memory mode's rank sums of a batch of grids by bucket ranking per pass, one grid at a time with the whole pool: each pass emits
-    a run of R's buckets (key and cell pair), cuts it into fine buckets of about BRANK_TARGET keys, writes them in fine-bucket order by
+def rank_brank(store, batch, rsum, csum, rcnt=None, ccnt=None):
+    """The rank sums of a batch of grids by bucket ranking per pass, one grid at a time with the whole pool: each pass emits a run of
+    R's buckets (key and cell pair), cuts it into fine buckets of about BRANK_TARGET keys, writes them in fine-bucket order by
     partitioned scatters (8 bits of the fine bucket per level), and ranks each fine bucket in one CTA (rank.cuh rank_pairs0 / 1; a
-    sort for the rest). Returns each grid's valid keys"""
+    sort for the rest). Exact mode (F) also counts each row's and column's valid keys into rcnt and ccnt (memory mode's are known:
+    all but the diagonal). Returns each grid's valid keys"""
     mod = module()
     gmod = kernel_gpu.module()
     rmod, rsz = kernel_gpu.rank_module()
@@ -1149,12 +1180,20 @@ def rank_brank(store, batch, rsum, csum):
     sizes = store.layout.sizes.astype(np.int64)
     K = int((sizes * (sizes - 1)).sum())
     tick(None)
-    cnt = cp.zeros((Gb, MM_STRIDE), dtype=cp.uint32)
-    gargs_all = (np.int32(Gb), np.int64(batch.n), batch.c1, batch.c2, batch.sgn, params, cellw)
-    launch_slices(store, "screen5_count", Gb, gargs_all + (cnt,), s5_smem(), 1, 8 * STR)
-    cnts = cnt.get().astype(np.int64)
-    del cnt
-    if np.any(cnts.sum(axis=1) != K):
+    if not store.lam:
+        c64 = cp.zeros((Gb, MM_STRIDE), dtype=cp.uint64)
+        launch_sweep(store, "sweep_count", batch, (c64, np.int32(1), rcnt, ccnt))
+        cnts = c64.get().astype(np.int64)
+        del c64
+        Ks = cnts.sum(axis=1).astype(np.uint64)
+    else:
+        cnt = cp.zeros((Gb, MM_STRIDE), dtype=cp.uint32)
+        gargs_all = (np.int32(Gb), np.int64(batch.n), batch.c1, batch.c2, batch.sgn, params, cellw)
+        launch_slices(store, "screen5_count", Gb, gargs_all + (cnt,), s5_smem(), 1, 8 * STR)
+        cnts = cnt.get().astype(np.int64)
+        del cnt
+        Ks = np.full(Gb, K, dtype=np.uint64)
+    if store.lam and np.any(cnts.sum(axis=1) != K):
         STATS["recount"] = STATS.get("recount", 0) + 1
         c64 = cp.zeros((Gb, MM_STRIDE), dtype=cp.uint64)
         dummy = cp.zeros(1, dtype=cp.uint64)
@@ -1171,7 +1210,12 @@ def rank_brank(store, batch, rsum, csum):
     posB = cp.empty(size, dtype=cp.uint64)
     lists = None
     for g in range(Gb):
-        gargs = (np.int32(1), np.int64(batch.n), batch.c1[g:g + 1], batch.c2[g:g + 1], batch.sgn[g:g + 1], params[g:g + 1], cellw[g:g + 1])
+        if store.lam:
+            gargs = (np.int32(1), np.int64(batch.n), batch.c1[g:g + 1], batch.c2[g:g + 1], batch.sgn[g:g + 1], params[g:g + 1],
+                     cellw[g:g + 1])
+        else:
+            gargs = (np.int32(1), np.int64(batch.n), batch.a[g:g + 1], batch.b[g:g + 1], batch.net[g:g + 1], params[g:g + 1],
+                     cellw[g:g + 1])
         targs = tuple(x[g:g + 1] for x in batch.targs)
         nb = int(batch.nb[g])
         shifts = batch.shifts(g)
@@ -1254,7 +1298,7 @@ def rank_brank(store, batch, rsum, csum):
             tick("t_rank")
     del keysA, posA, keysB, posB
 
-    return np.full(Gb, K, dtype=np.uint64)
+    return Ks
 
 
 SPT = 256

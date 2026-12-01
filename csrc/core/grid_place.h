@@ -40,7 +40,7 @@ HYPERCOM_NOINLINE void fill_slabs(const Cells &c, Team &tm, const Buckets &bk, W
   };
   for(size_t blk = ck.b0; blk < ck.b1; ++blk){
     const size_t s = c.block_start[blk + 1] - c.block_start[blk], i0 = ck.i0, m = std::min(ck.i1, s) - i0;
-    for(size_t jj = 0; jj < s; ++jj){
+    for(size_t jj = std::min(ck.j0, s), j1 = std::min(ck.j1, s); jj < j1; ++jj){
       uint16_t *bc = tm.bucket.data() + c.block_off[blk] + jj * s + i0;
       const Column col = column_values(c, tm, w, blk, jj, i0, m);
       if(col.kk){
@@ -66,7 +66,7 @@ template <bool TABLE> void count_chunk(const Cells &c, Team &tm, const Buckets &
   std::fill(cnt, cnt + bk.nb + 2, 0u);
   for(size_t blk = ck.b0; blk < ck.b1; ++blk){
     const size_t s = c.block_start[blk + 1] - c.block_start[blk], i0 = ck.i0, m = std::min(ck.i1, s) - i0;
-    for(size_t jj = 0; jj < s; ++jj){
+    for(size_t jj = std::min(ck.j0, s), j1 = std::min(ck.j1, s); jj < j1; ++jj){
       uint16_t *bc = tm.multi ? w.bc.data() : tm.bucket.data() + c.block_off[blk] + jj * s + i0;
       const size_t diag = jj - i0;       // wraps above m when the diagonal is not in the chunk
       const Column col = column_values(c, tm, w, blk, jj, i0, m);
@@ -128,7 +128,7 @@ void place_chunk_ids(const Cells &c, Team &tm, const Buckets &bk, size_t ch, Wor
   uint64_t *pool = tm.pool.get();
   for(size_t blk = ck.b0; blk < ck.b1; ++blk){
     const size_t s = c.block_start[blk + 1] - c.block_start[blk], i0 = ck.i0, m = std::min(ck.i1, s) - i0;
-    for(size_t jj = 0; jj < s; ++jj){
+    for(size_t jj = std::min(ck.j0, s), j1 = std::min(ck.j1, s); jj < j1; ++jj){
       const Column col = column_values(c, tm, w, blk, jj, i0, m);
       const uint16_t *bc = tm.bucket.data() + c.block_off[blk] + jj * s + i0;
       for(size_t i = 0; i < m; ++i){
@@ -153,7 +153,7 @@ template <bool TABLE> void place_chunk_six(const Cells &c, Team &tm, const Bucke
   uint64_t *ext = tm.ext.data();
   for(size_t blk = ck.b0; blk < ck.b1; ++blk){
     const size_t s = c.block_start[blk + 1] - c.block_start[blk], i0 = ck.i0, m = std::min(ck.i1, s) - i0;
-    for(size_t jj = 0; jj < s; ++jj){
+    for(size_t jj = std::min(ck.j0, s), j1 = std::min(ck.j1, s); jj < j1; ++jj){
       const Column col = column_values(c, tm, w, blk, jj, i0, m);
       const uint16_t *bc = tm.bucket.data() + c.block_off[blk] + jj * s + i0;
       for(size_t i = 0; i < m; ++i){
@@ -205,7 +205,7 @@ template <bool TABLE> void place_chunk_six_nt(const Cells &c, Team &tm, const Bu
   };
   for(size_t blk = ck.b0; blk < ck.b1; ++blk){
     const size_t s = c.block_start[blk + 1] - c.block_start[blk], i0 = ck.i0, m = std::min(ck.i1, s) - i0;
-    for(size_t jj = 0; jj < s; ++jj){
+    for(size_t jj = std::min(ck.j0, s), j1 = std::min(ck.j1, s); jj < j1; ++jj){
       const Column col = column_values(c, tm, w, blk, jj, i0, m);
       const uint16_t *bc = tm.bucket.data() + c.block_off[blk] + jj * s + i0;
       for(size_t i = 0; i < m; ++i){

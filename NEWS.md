@@ -16,6 +16,9 @@ p_adj and order (priorities to the last bit, but for R's exp rounding 1 in ~2,00
   (nanobind, scikit-build-core). R and Python run the same source, so the same scores on the same computer by construction. **numba
   is no longer used** (nor `OMP_WAIT_POLICY`); installing from source needs a C++ compiler, wheels are built in GitHub Actions.
   Memory mode always ranks in 3 passes, as R (no longer 1-3 by `memory_gb`). Results unchanged.
+* **CPU memory mode ~20% faster, exact scoring ~7%** (2026-12-01, the shared core's CPU kernels): each stored tile read once for both
+  cells of a pair when screening, smaller pieces of each grid shared out among the threads, each memory-mode pass looking up only
+  its own entries. Results identical to the last bit; peak memory unchanged. The GPU kernels are unchanged.
 * **Screening** of background and real pairs with p-values (R's bucket table, so R's bounds and estimates): `exact_priority`.
 * **Memory mode** (log-domain integer keys in tiles, 3 passes) when exact scoring does not fit `memory_gb`.
 * **Resume**: `resume=True` keeps the pairs scored so far in `outdir/6.priority/cache`.

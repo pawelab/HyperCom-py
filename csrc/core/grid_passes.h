@@ -10,8 +10,9 @@
 namespace {
 
 // Multi: the in-range entries of rows [i0, i0 + m) of column jj of block blk, keys in [kmin, kend) (kend 0: no upper end) and not
-// skipped, made as count_chunk makes them: their rows to w.ix and buckets to w.bc without a branch (each entry written, the count
-// advanced by the in-range flag); returns how many. col: the column's keys (memory mode) or Q
+// skipped: their rows to w.ix without a branch (each row written, the count advanced by the in-range flag), then the buckets of
+// those only to w.bc (a pass holds about 1 / passes of the entries, so most keys are never looked up); returns how many. col: the
+// column's keys (memory mode) or Q
 template <bool TABLE> size_t column_buckets_in(const Cells &c, Team &tm, const Buckets &bk, size_t blk, size_t jj, size_t i0, size_t m,
                                                Work &w, uint64_t kmin, uint64_t kend, Column &col){
   col = column_values(c, tm, w, blk, jj, i0, m);
@@ -26,9 +27,9 @@ template <bool TABLE> size_t column_buckets_in(const Cells &c, Team &tm, const B
     for(size_t i = 0; i < m; ++i){
       const uint64_t k = kk[i];
       ix[n] = (uint32_t) i;
-      bc[n] = (uint16_t) bk.locate<TABLE>(k);
       n += (size_t) ((k >= kmin) & (k < top) & (i != diag));
     }
+    for(size_t t = 0; t < n; ++t) bc[t] = (uint16_t) bk.locate<TABLE>(kk[ix[t]]);
     return n;
   }
   for(size_t i = 0; i < m; ++i){
@@ -37,8 +38,12 @@ template <bool TABLE> size_t column_buckets_in(const Cells &c, Team &tm, const B
     const bool skip = zero_or_nan(u) || i == diag;
     const uint64_t k = flip_key(u);
     ix[n] = (uint32_t) i;
-    bc[n] = (uint16_t) bk.locate<TABLE>(k);
     n += (size_t) ((k >= kmin) & (k < top) & !skip);
+  }
+  for(size_t t = 0; t < n; ++t){
+    uint64_t u;
+    std::memcpy(&u, q + ix[t], sizeof u);
+    bc[t] = (uint16_t) bk.locate<TABLE>(flip_key(u));
   }
   return n;
 }
@@ -103,7 +108,7 @@ void place_chunk_range(const Cells &c, Team &tm, const Buckets &bk, size_t ch, W
   const uint32_t *ix = w.ix.data();
   for(size_t blk = ck.b0; blk < ck.b1; ++blk){
     const size_t s = c.block_start[blk + 1] - c.block_start[blk], i0 = ck.i0, m = std::min(ck.i1, s) - i0;
-    for(size_t jj = 0; jj < s; ++jj){
+    for(size_t jj = std::min(ck.j0, s), j1 = std::min(ck.j1, s); jj < j1; ++jj){
       Column col;
       const size_t n = column_buckets_any(c, tm, bk, blk, jj, i0, m, w, kmin, kend, col);
       for(size_t t = 0; t < n; ++t){
@@ -118,7 +123,8 @@ void place_chunk_range(const Cells &c, Team &tm, const Buckets &bk, size_t ch, W
 }
 
 // Multi: the integer rank sums of chunk ch's entries in buckets [d0, d1), their buckets recomputed; rows to msum (a chunk's rows are
-// its own), columns to the team's column sums (isum / icnt), all divided after the last pass
+// its own) or, in a chunk of a column range, to the team's row sums (rsum / rcnt); columns to the team's column sums (isum / icnt);
+// all divided after the last pass
 void sum_chunk_range(const Cells &c, Team &tm, const Buckets &bk, size_t ch, Work &w, size_t d0, size_t d1, uint64_t kmin, uint64_t kend){
   const uint32_t *cnt = tm.cnt.data() + ch * tm.stride;
   const char **rp = w.rp.data();
@@ -130,8 +136,10 @@ void sum_chunk_range(const Cells &c, Team &tm, const Buckets &bk, size_t ch, Wor
   for(size_t blk = ck.b0; blk < ck.b1; ++blk){
     const size_t first = c.block_start[blk], s = c.block_start[blk + 1] - first;
     const size_t i0 = ck.i0, m = std::min(ck.i1, s) - i0;
-    uint64_t *sc = tm.msum.data() + 2 * (first + i0);  // row sum and count of row i at 2 i, 2 i + 1
-    for(size_t jj = 0; jj < s; ++jj){
+    const bool rows_split = ck.j0 > 0 || ck.j1 < s;
+    uint64_t *sc = rows_split ? w.irc.data() : tm.msum.data() + 2 * (first + i0);  // row sum and count of row i at 2 i, 2 i + 1
+    if(rows_split) std::fill(sc, sc + 2 * m, (uint64_t) 0);
+    for(size_t jj = std::min(ck.j0, s), j1 = std::min(ck.j1, s); jj < j1; ++jj){
       Column col;
       const size_t n = column_buckets_any(c, tm, bk, blk, jj, i0, m, w, kmin, kend, col);
       uint64_t cs = 0;
@@ -148,6 +156,12 @@ void sum_chunk_range(const Cells &c, Team &tm, const Buckets &bk, size_t ch, Wor
       tm.isum[first + jj].fetch_add(cs, std::memory_order_relaxed);
       tm.icnt[first + jj].fetch_add(n, std::memory_order_relaxed);
     }
+    if(rows_split){
+      for(size_t k = 0; k < m; ++k){
+        tm.rsum[first + i0 + k].fetch_add(sc[2 * k], std::memory_order_relaxed);
+        tm.rcnt[first + i0 + k].fetch_add(sc[2 * k + 1], std::memory_order_relaxed);
+      }
+    }
   }
 }
 
@@ -160,6 +174,18 @@ void finish_columns(const Cells &c, Team &tm, size_t me, double denom, double *r
     rcv[c.out[k]] = rank_mean(tm.isum[k].load(std::memory_order_relaxed), tm.icnt[k].load(std::memory_order_relaxed), denom);
     tm.isum[k].store(0, std::memory_order_relaxed);
     tm.icnt[k].store(0, std::memory_order_relaxed);
+  }
+}
+
+// One pass: member me's share of the cells whose row sums were added up across column ranges (rsum / rcnt), one division each, and
+// those sums reset for the next grid
+void finish_rows(const Cells &c, Team &tm, size_t me, double denom, double *snd){
+  const size_t n = c.out.size();
+  for(size_t k = n * me / tm.size, k1 = n * (me + 1) / tm.size; k < k1; ++k){
+    if(!tm.rsplit_cell[k]) continue;
+    snd[c.out[k]] = rank_mean(tm.rsum[k].load(std::memory_order_relaxed), tm.rcnt[k].load(std::memory_order_relaxed), denom);
+    tm.rsum[k].store(0, std::memory_order_relaxed);
+    tm.rcnt[k].store(0, std::memory_order_relaxed);
   }
 }
 
@@ -187,8 +213,11 @@ void run_passes(const Cells &c, Team &tm, size_t me, const Buckets &bk, Work &w,
   }
   const double denom = (double) w.start[NB] - 1.0;
   for(size_t k = n * me / tm.size, k1 = n * (me + 1) / tm.size; k < k1; ++k){
-    snd[c.out[k]] = rank_mean(tm.msum[2 * k], tm.msum[2 * k + 1], denom);
+    const uint64_t rs = tm.rsum[k].load(std::memory_order_relaxed), rn = tm.rcnt[k].load(std::memory_order_relaxed);
+    snd[c.out[k]] = rank_mean(tm.msum[2 * k] + rs, tm.msum[2 * k + 1] + rn, denom);
     tm.msum[2 * k] = tm.msum[2 * k + 1] = 0;
+    tm.rsum[k].store(0, std::memory_order_relaxed);
+    tm.rcnt[k].store(0, std::memory_order_relaxed);
   }
   finish_columns(c, tm, me, denom, rcv);
 }

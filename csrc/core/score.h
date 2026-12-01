@@ -162,6 +162,7 @@ void run_team(const Cells &c, Team &tm, size_t me, const int *lig, const int *re
     if(tm.has_split){
       tm.bar.sync(failed);
       finish_columns(c, tm, me, denom, rcv + g * n);
+      if(tm.has_rsplit) finish_rows(c, tm, me, denom, snd + g * n);
     }
     trim_work(w);
   }

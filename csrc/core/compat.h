@@ -36,6 +36,17 @@ inline int clz64(uint64_t x){
 #endif
 }
 
+// Hint to load the cache line holding p (no effect on results; a no-op where there is no prefetch instruction)
+inline void prefetch(const void *p){
+#if defined(HYPERCOM_MSVC) && defined(HYPERCOM_X86)
+  _mm_prefetch((const char *) p, _MM_HINT_T0);
+#elif !defined(HYPERCOM_MSVC)
+  __builtin_prefetch(p);
+#else
+  (void) p;
+#endif
+}
+
 }  // namespace hc
 
 #endif

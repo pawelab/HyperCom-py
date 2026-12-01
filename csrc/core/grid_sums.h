@@ -52,8 +52,8 @@ inline const char *bucket_ranks(const Team &tm, const Work &w, size_t d){
 }
 
 // Sender and receiver sums of chunk ch as exact integers, each column's ranks taken from the chunk's entries of each bucket in
-// position order: rows of the chunk complete here, columns too when the chunk holds whole blocks, else added to the team's column
-// sums for run_team to finish
+// position order: rows of the chunk complete here when it holds all their columns, else added to the team's row sums; columns
+// complete here when the chunk holds whole blocks, else added to the team's column sums; run_team finishes both
 template <Store STORE> void sum_chunk(const Cells &c, Team &tm, const Buckets &bk, size_t ch, double denom, Work &w, double *snd,
                                       double *rcv){
   const uint64_t *pool = tm.pool.get();
@@ -75,7 +75,7 @@ template <Store STORE> void sum_chunk(const Cells &c, Team &tm, const Buckets &b
     const size_t i0 = ck.i0, m = std::min(ck.i1, s) - i0;
     const int *out = c.out.data() + first;
     std::fill(sc, sc + 2 * m, (uint64_t) 0);
-    for(size_t jj = 0; jj < s; ++jj){
+    for(size_t jj = std::min(ck.j0, s), j1 = std::min(ck.j1, s); jj < j1; ++jj){
       const uint16_t *bc = tm.bucket.data() + off + jj * s + i0;
       if(STORE == Store::SLABS) pull_slabs(bc, m, rk, pool, link, at);
       else if(tm.local) pull_runs<true>(bc, m, rk, rp, w.start.data());
@@ -95,6 +95,14 @@ template <Store STORE> void sum_chunk(const Cells &c, Team &tm, const Buckets &b
         tm.isum[first + jj].fetch_add(cs, std::memory_order_relaxed);
         tm.icnt[first + jj].fetch_add(cn, std::memory_order_relaxed);
       }
+    }
+    if(ck.j0 > 0 || ck.j1 < s){
+      // a column range of its rows: their sums are added up across the row's chunks and divided in finish_rows
+      for(size_t k = 0; k < m; ++k){
+        tm.rsum[first + i0 + k].fetch_add(sc[2 * k], std::memory_order_relaxed);
+        tm.rcnt[first + i0 + k].fetch_add(sc[2 * k + 1], std::memory_order_relaxed);
+      }
+      continue;
     }
     for(size_t k = 0; k < m; ++k) snd[out[i0 + k]] = rank_mean(sc[2 * k], sc[2 * k + 1], denom);
   }

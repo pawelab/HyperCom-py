@@ -27,9 +27,9 @@
 // Memory mode (GridScreen on Λ): the same buckets, passes and teams on the integer keys of f2.h, A[i] + B'[j] + Λ[i, j], read from
 // Λ's tiles instead of F, so the bounds hold for the memory-mode scores as the exact ones do for the exact scores. The keys are
 // integers made from integers, so they do not depend on the threads either. Only the diagonal is skipped (a and b are positive and
-// finite, so no key stands for 0 or NaN). The count pass takes a unit's columns (one column of tiles) a chunk of rows at a time: their
-// Λ, gathered once from whole tiles into a strip, serves all of them. Memory: Λ's ~3 B per entry instead of the blocks' 8, so R gives
-// an id budget of 2 B per entry, one team for all threads, one id buffer.
+// finite, so no key stands for 0 or NaN). The count pass reads each stored tile once and makes the keys of (i, j) and (j, i) from it
+// (count_tiles); the ids are kept tile-major. Memory: Λ's ~3 B per entry instead of the blocks' 8, so R gives an id budget of 2 B per
+// entry, one team for all threads, one id buffer (whole tiles: about 1 + 14 / s times 2 B per entry for a block of s cells).
 //
 // Include in exactly one translation unit of the host (the kernel's internals have internal linkage), not with score.h.
 #ifndef HYPERCOM_SCREEN_H
@@ -64,12 +64,13 @@ const int SCREEN_SAMPLE_BITS = 20;      // or less often, every (entries >> 20)-
 const size_t CHUNK = 256;               // rows of Q made at once
 const size_t COLS = 8;                  // columns per unit of work
 
-// The blocks: cells of each, offsets, and units of work (COLS columns of one block)
+// The blocks: cells of each, offsets, and units of work (COLS columns of one block). Memory mode keeps the ids tile-major (count_tiles):
+// a block's at toffid, 64 per tile of 8 x 8, tiles_total in all
 struct Layout {
   std::vector<std::vector<int>> members;
   std::vector<uint64_t> size_of;        // the block size of each cell
-  std::vector<size_t> off;
-  size_t total = 0;
+  std::vector<size_t> off, toffid;
+  size_t total = 0, tiles_total = 0;
   struct Unit {
     size_t blk, j0, j1;
   };
@@ -85,29 +86,36 @@ Layout make_layout(const int *sample, size_t n){
   }
   for(size_t blk = 0; blk < lay.members.size(); ++blk){
     const size_t s = lay.members[blk].size();
+    const size_t nT = (s + f2::TILE - 1) / f2::TILE;
     lay.off.push_back(lay.total);
     lay.total += s * s;
+    lay.toffid.push_back(lay.tiles_total);
+    lay.tiles_total += f2::TILE * f2::TILE * nT * nT;
     for(size_t j0 = 0; j0 < s; j0 += COLS) lay.units.push_back({blk, j0, std::min(s, j0 + COLS)});
   }
   return lay;
 }
 
-// a and b of each block, contiguous; in memory mode also their keys (tile_keys)
+// a and b of each block, contiguous; in memory mode also their keys (gather_share)
 struct GridData {
   std::vector<std::vector<double>> a, b;
   std::vector<std::vector<int64_t>> ka, kb;
 };
 
-void gather(const Layout &lay, const double *a, const double *b, GridData &gd){
-  gd.a.resize(lay.members.size());
-  gd.b.resize(lay.members.size());
-  for(size_t blk = 0; blk < lay.members.size(); ++blk){
-    const std::vector<int> &m = lay.members[blk];
-    gd.a[blk].resize(m.size());
-    gd.b[blk].resize(m.size());
-    for(size_t k = 0; k < m.size(); ++k){
-      gd.a[blk][k] = a[m[k]];
-      gd.b[blk][k] = b[m[k]];
+// GridData's buffers for the blocks (ka, kb: memory mode)
+void size_grid_data(const Layout &lay, bool keys, GridData &gd){
+  const size_t nblocks = lay.members.size();
+  gd.a.resize(nblocks);
+  gd.b.resize(nblocks);
+  gd.ka.resize(keys ? nblocks : 0);
+  gd.kb.resize(keys ? nblocks : 0);
+  for(size_t blk = 0; blk < nblocks; ++blk){
+    const size_t s = lay.members[blk].size();
+    gd.a[blk].resize(s);
+    gd.b[blk].resize(s);
+    if(keys){
+      gd.ka[blk].resize(s);
+      gd.kb[blk].resize(s);
     }
   }
 }
@@ -255,18 +263,31 @@ struct Input {
   int sh = 0;                           // 52 - p: the keys' rounding shift
 };
 
-// Memory mode: the keys of each block's a and b, as score.h makes them: ka = fix(ln a), kb = fix(ln b - ln D) + Λ's base
-void tile_keys(const Layout &lay, const Input &in, GridData &gd){
-  gd.ka.resize(lay.members.size());
-  gd.kb.resize(lay.members.size());
-  for(size_t blk = 0; blk < lay.members.size(); ++blk){
-    const size_t s = lay.members[blk].size();
-    gd.ka[blk].resize(s);
-    gd.kb[blk].resize(s);
-    for(size_t k = 0; k < s; ++k){
-      gd.ka[blk][k] = f2::round_shift(f2::fixlog52(gd.a[blk][k]), in.sh);
-      gd.kb[blk][k] = f2::round_shift(f2::fixlog52(gd.b[blk][k]) - in.lD[blk][k], in.sh) + in.base[blk];
+// Bucket ids a team holds: one per entry, memory mode tile-major (whole tiles of 64)
+inline size_t id_count(const Layout &lay, const Input &in){
+  return in.lam ? lay.tiles_total : lay.total;
+}
+
+// Member me of k: a and b of grid g for its share of the positions (blocks in order, the cells of a block in order), and in memory mode
+// their keys, as score.h makes them: ka = fix(ln a), kb = fix(ln b - ln D) + Λ's base. Every member gathers its share (one member alone
+// took 13 % of memory-mode screening at 20k cells: two logs per cell)
+void gather_share(const Layout &lay, const Input &in, size_t g, GridData &gd, size_t me, size_t k){
+  const size_t p0 = in.n * me / k, p1 = in.n * (me + 1) / k;
+  const double *A = in.A + (size_t) in.lig[g] * in.nA, *B = in.B + (size_t) in.rec[g];
+  size_t first = 0;
+  for(size_t blk = 0; blk < lay.members.size() && first < p1; ++blk){
+    const std::vector<int> &m = lay.members[blk];
+    const size_t s = m.size(), q0 = std::max(p0, first) - first, q1 = std::min(p1, first + s) - first;
+    for(size_t q = q0; q < q1; ++q){
+      const double a = A[m[q]], b = B[(size_t) m[q] * in.nB];
+      gd.a[blk][q] = a;
+      gd.b[blk][q] = b;
+      if(in.lam){
+        gd.ka[blk][q] = f2::round_shift(f2::fixlog52(a), in.sh);
+        gd.kb[blk][q] = f2::round_shift(f2::fixlog52(b) - in.lD[blk][q], in.sh) + in.base[blk];
+      }
     }
+    first += s;
   }
 }
 
@@ -282,33 +303,76 @@ template <class Fn> void sample_tiles(const Layout &lay, const Input &in, const 
   }
 }
 
-// Memory mode: count_unit on the keys. Row chunks outer: a unit's columns are one column of tiles, so each chunk's strip of their
-// Λ (column-major, from whole tiles; those below the diagonal tiles transposed) is gathered once for all of them. Ids by position
-// and counts do not depend on the order.
+// Memory mode: count_unit on the keys, each stored Λ tile read once, in storage order. Unit J (one column of tiles) takes tiles (I, J),
+// I <= J, contiguous in the block's tiles; an entry gives the key of (i, j) and, off the diagonal tiles, of (j, i) (Λ is symmetric):
+// each Λ entry is decoded once for both, and no tile is read transposed. Ids are tile-major (tile (I, J) at toffid + 64 (J nT + I),
+// entry (r, c) of the tile at 8 c + r), so the mirrored ids fill whole 128-byte tiles of unit I's part. Counts and ids do not depend
+// on the order of the units (run_member takes them last first: the units of high J hold the most tiles).
 template <class Count> void count_tiles(const Layout &lay, const Input &in, const GridData &gd, const ScreenBuckets &bk, const Layout::Unit &u,
                                         Count *cnt, uint16_t *ids){
   static_assert(COLS == f2::TILE, "a unit of work is one column of tiles");
-  const size_t s = lay.members[u.blk].size(), off = lay.off[u.blk], J = u.j0 / f2::TILE, ncol = u.j1 - u.j0;
+  const size_t TL = f2::TILE, s = lay.members[u.blk].size(), nT = (s + TL - 1) / TL, J = u.j0 / TL, c1 = u.j1 - u.j0;
   const int64_t *ka = gd.ka[u.blk].data(), *kb = gd.kb[u.blk].data();
   const char *T = in.lam + in.toff[u.blk];
-  int64_t strip[COLS * CHUNK];
-  for(size_t i0 = 0; i0 < s; i0 += CHUNK){
-    const size_t m = std::min(CHUNK, s - i0);
-    f2::tile_strip(T, J, ncol, i0, i0 + m, strip);
-    for(size_t jj = u.j0; jj < u.j1; ++jj){
-      const int64_t *col = strip + (jj - u.j0) * m, bj = kb[jj];
-      uint16_t *id = ids + off + jj * s + i0;
-      const size_t diag = jj - i0;     // wraps above m when the diagonal is not in these rows
-      for(size_t k = 0; k < m; ++k){
-        if(k == diag){
-          id[k] = SKIP;
+  uint16_t *base = ids + lay.toffid[u.blk];
+  for(size_t I = 0; I <= J; ++I){
+    const char *t = T + f2::TILE_BYTES * (J * (J + 1) / 2 + I);
+    const size_t r1 = std::min(TL, s - TL * I);
+    uint16_t *idt = base + TL * TL * (J * nT + I), *idm = base + TL * TL * (I * nT + J);
+    for(size_t c = 0; c < c1; ++c){
+      const size_t j = TL * J + c;
+      for(size_t r = 0; r < r1; ++r){
+        const size_t i = TL * I + r;
+        const int64_t v = (int64_t) f2::get48(t + 6 * (TL * c + r));
+        if(i == j){
+          idt[TL * c + r] = SKIP;
           continue;
         }
-        const size_t d = bk.locate((uint64_t) (ka[i0 + k] + bj + col[k]) ^ SIGN);
+        const size_t d = bk.locate((uint64_t) (ka[i] + kb[j] + v) ^ SIGN);
         ++cnt[d];
-        id[k] = (uint16_t) d;
+        idt[TL * c + r] = (uint16_t) d;
+        if(I < J){
+          const size_t d2 = bk.locate((uint64_t) (ka[j] + kb[i] + v) ^ SIGN);
+          ++cnt[d2];
+          idm[TL * r + c] = (uint16_t) d2;
+        }
       }
     }
+  }
+}
+
+// Memory mode: sum_unit on the tile-major ids; the same integer sums, so the same bounds
+template <class Count> void sum_tiles(const Layout &lay, const Layout::Unit &u, const Count *st, const uint16_t *ids, double denom, uint64_t *rows,
+                                      double *rlo, double *rhi){
+  const std::vector<int> &mem = lay.members[u.blk];
+  const size_t TL = f2::TILE, s = mem.size(), nT = (s + TL - 1) / TL, J = u.j0 / TL, c1 = u.j1 - u.j0;
+  const uint16_t *base = ids + lay.toffid[u.blk];
+  uint64_t cl[f2::TILE] = {0}, ch[f2::TILE] = {0}, skip[f2::TILE] = {0};
+  for(size_t I = 0; I < nT; ++I){
+    const uint16_t *idt = base + TL * TL * (J * nT + I);
+    const size_t r1 = std::min(TL, s - TL * I);
+    for(size_t c = 0; c < c1; ++c){
+      for(size_t r = 0; r < r1; ++r){
+        const uint16_t d = idt[TL * c + r];
+        uint64_t *rw = rows + 3 * (size_t) mem[TL * I + r];
+        if(d == SKIP){
+          ++rw[2];
+          ++skip[c];
+          continue;
+        }
+        const uint64_t l = st[d], h = st[d + 1];
+        rw[0] += l;
+        rw[1] += h;
+        cl[c] += l;
+        ch[c] += h;
+      }
+    }
+  }
+  for(size_t c = 0; c < c1; ++c){
+    const size_t jj = TL * J + c;
+    const uint64_t cn = s - skip[c];
+    rlo[mem[jj]] = (double) cl[c] / ((double) cn * denom);
+    rhi[mem[jj]] = (double) (ch[c] - cn) / ((double) cn * denom);
   }
 }
 
@@ -318,7 +382,7 @@ struct Output {
 
 // A team of threads that screens one grid at a time: grids from a shared queue, units of columns shared out among the members,
 // counts and row sums per member, merged. Every member works out the buckets itself from the members' samples (no wait for one
-// member). Every buffer is made before the threads start (the leader gathers each grid's a and b into buffers already sized, and
+// member). Every buffer is made before the threads start (the members gather each grid's a and b into buffers already sized, and
 // each member's bucket table has room for every coarse cell), so no team thread allocates.
 template <class Count> struct ScreenTeam {
   size_t size = 0;
@@ -329,7 +393,6 @@ template <class Count> struct ScreenTeam {
   std::vector<std::vector<uint64_t>> rows, hist, h;     // rows: each member's row sums, 3 per cell (sum_unit)
   std::vector<ScreenBuckets> bk;
   std::vector<uint64_t> lo, hi;
-  std::vector<double> b;
   GridData gd;
   std::atomic<size_t> unit[4];
   hc::Barrier bar;
@@ -339,17 +402,16 @@ template <class Count> struct ScreenTeam {
   ScreenTeam(const Layout &lay, const Input &in, size_t members, size_t t, hc::ScreenIds *kept) : size(members),
     cnt(members, std::vector<Count>(IDS_MAX + 2, 0)), start(IDS_MAX + 3, 0), rows(members, std::vector<uint64_t>(3 * in.n, 0)),
     hist(members, std::vector<uint64_t>((size_t) 1 << COARSE_BITS, 0)),
-    h(members, std::vector<uint64_t>((size_t) 1 << COARSE_BITS, 0)), bk(members), lo(members), hi(members), b(in.n), bar(members) {
+    h(members, std::vector<uint64_t>((size_t) 1 << COARSE_BITS, 0)), bk(members), lo(members), hi(members), bar(members) {
     for(auto &x : bk) x.cell.reserve((size_t) 1 << COARSE_BITS);
+    const size_t nids = id_count(lay, in);
     if(kept){
-      ids = kept->get(t, lay.total);
+      ids = kept->get(t, nids);
     } else {
-      own.resize(lay.total);
+      own.resize(nids);
       ids = own.data();
     }
-    for(size_t k = 0; k < in.n; ++k) b[k] = in.B[(size_t) in.rec[0] + k * in.nB];
-    gather(lay, in.A + (size_t) in.lig[0] * in.nA, b.data(), gd);
-    if(in.lam) tile_keys(lay, in, gd);
+    size_grid_data(lay, in.lam != nullptr, gd);
     for(auto &u : unit) u.store(0);
   }
 };
@@ -363,16 +425,13 @@ template <class Count> void run_member(const Layout &lay, const Input &in, const
   for(;;){
     if(me == 0){
       tm.g = next.fetch_add(1);
-      if(tm.g < in.G){
-        for(size_t c = 0; c < n; ++c) tm.b[c] = in.B[(size_t) in.rec[tm.g] + c * in.nB];
-        gather(lay, in.A + (size_t) in.lig[tm.g] * in.nA, tm.b.data(), tm.gd);
-        if(in.lam) tile_keys(lay, in, tm.gd);
-      }
       for(auto &u : tm.unit) u.store(0);
     }
     if(!tm.bar.wait(failed)) return;
     const size_t g = tm.g;
     if(g >= in.G) break;
+    gather_share(lay, in, g, tm.gd, me, k);
+    if(!tm.bar.wait(failed)) return;
 
     uint64_t lo = ~(uint64_t) 0, hi = 0;
     auto range = [&](uint64_t key){ lo = std::min(lo, key); hi = std::max(hi, key); };
@@ -400,7 +459,7 @@ template <class Count> void run_member(const Layout &lay, const Input &in, const
 
     Count *cm = tm.cnt[me].data();
     for(size_t x = tm.unit[2].fetch_add(1); x < U; x = tm.unit[2].fetch_add(1)){
-      if(in.lam) count_tiles(lay, in, tm.gd, bk, lay.units[x], cm, tm.ids);
+      if(in.lam) count_tiles(lay, in, tm.gd, bk, lay.units[U - 1 - x], cm, tm.ids);
       else count_unit(lay, in.F, tm.gd, bk, lay.units[x], cm, tm.ids);
     }
     if(!tm.bar.wait(failed)) return;
@@ -421,7 +480,8 @@ template <class Count> void run_member(const Layout &lay, const Input &in, const
     }
     if(!tm.bar.wait(failed)) return;
     for(size_t x = tm.unit[3].fetch_add(1); x < U; x = tm.unit[3].fetch_add(1)){
-      sum_unit(lay, lay.units[x], tm.start.data(), tm.ids, tm.denom, tm.rows[me].data(), out.rlo + g * n, out.rhi + g * n);
+      if(in.lam) sum_tiles(lay, lay.units[x], tm.start.data(), tm.ids, tm.denom, tm.rows[me].data(), out.rlo + g * n, out.rhi + g * n);
+      else sum_unit(lay, lay.units[x], tm.start.data(), tm.ids, tm.denom, tm.rows[me].data(), out.rlo + g * n, out.rhi + g * n);
     }
     if(!tm.bar.wait(failed)) return;
     for(size_t i = n * me / k; i < n * (me + 1) / k; ++i){
@@ -454,7 +514,7 @@ template <class Count> void screen_teams(const Layout &lay, const Input &in, con
       for(size_t me = 0; me < teams[t]->size; ++me) member.emplace_back(t, me);
     }
   } catch(const std::bad_alloc &){
-    throw hc::OutOfMemory("grid screening: not enough memory for the bucket ids (" + std::to_string(lay.total * sizeof(uint16_t) >> 20) +
+    throw hc::OutOfMemory("grid screening: not enough memory for the bucket ids (" + std::to_string(id_count(lay, in) * sizeof(uint16_t) >> 20) +
                           " MB per team of threads)");
   }
   std::atomic<size_t> next(0);
@@ -526,7 +586,7 @@ class GridScreen {
 #else
     const bool narrow = lay.total < ((uint64_t) 1 << 32);
 #endif
-    const double ids = (double) lay.total * sizeof(uint16_t);
+    const double ids = (double) id_count(lay, in) * sizeof(uint16_t);
     const size_t k = id_budget > 0 ? (size_t) std::min<double>(nt, std::max(1.0, std::ceil(nt * ids / id_budget))) : (size_t) nt;
     if(narrow) screen_teams<uint32_t>(lay, in, out, nt, k, step, kept, check);
     else screen_teams<uint64_t>(lay, in, out, nt, k, step, kept, check);

@@ -151,14 +151,24 @@ const double *block_column(const Cells &c, size_t blk, size_t jj, size_t i0, siz
   return q;
 }
 
-// A sum unit: rows [i0, min(i1, s)) of each block in [b0, b1); head: the first row range of its blocks, last: the last one
+// A sum unit: rows [i0, min(i1, s)) of columns [j0, min(j1, s)) of each block in [b0, b1); head: the first row range of its blocks,
+// last: the last one
 struct Chunk {
   size_t b0, b1, i0, i1;
   bool head, last;
+  size_t j0 = 0, j1 = SIZE_MAX;
 };
 
-// A team of threads scores one grid at a time. The blocks are cut into chunks of about cap / size entries: runs of whole
-// blocks, or row ranges of a big block; a chunk's entries are in position order (column by column, the chunk's rows of
+// Work units. With one per thread, a thread the OS moves to a slower core holds up every barrier; more row ranges alone did not help
+// exact scoring (2026-11-30), as shorter runs of F's columns cost what the balance gains. So exact scoring keeps a row range per
+// thread and cuts each row range of a big block into SPLIT_EXACT column ranges; memory mode makes STRIPS_MEMORY times as many chunks
+// and cuts each row range of a big block into SPLIT_MEMORY column ranges. A column range's row sums are added up in the team's
+// rsum / rcnt and divided after the sums, as split columns already are. Structure, not this machine's caches: measured 2026-12-01
+// (CPU round), barrier waits 15-19 % to 4-7 % of thread time, scores bit for bit the same
+const size_t SPLIT_EXACT = 4, STRIPS_MEMORY = 4, SPLIT_MEMORY = 2;
+
+// A team of threads scores one grid at a time. The blocks are cut into chunks of about cap / size entries (memory mode: a
+// STRIPS_MEMORY-th of that): runs of whole blocks, or row ranges of a big block, each cut into column ranges; a chunk's entries are in position order (column by column, the chunk's rows of
 // each). When the whole call has one thread, the team appends each entry to its bucket's list of slabs in one pass.
 // Otherwise a first pass counts each chunk's entries per bucket and a second puts them in place, so a bucket is one run of
 // the pool holding its chunks' entries in order, with no slack: smaller, and faster when several threads share the memory.
@@ -176,7 +186,9 @@ struct Team {
                                                                  kb(c.LamT ? c.out.size() : 0), lo(size), hi(size) {
     // a chunk holds at most 2 x target entries (a run of blocks) or target + s (rows of a block of s cells): only a grid of CHUNK_MAX
     // entries or more needs smaller chunks, so smaller grids are cut as before (one thread: one chunk, slabs)
-    const size_t nblocks = c.block_start.size() - 1, even = (c.cap + size - 1) / size,
+    const bool memory = c.LamT != nullptr;
+    const size_t parts = size * (memory ? STRIPS_MEMORY : 1), split = memory ? SPLIT_MEMORY : SPLIT_EXACT;
+    const size_t nblocks = c.block_start.size() - 1, even = (c.cap + parts - 1) / parts,
                  target = c.cap >= CHUNK_MAX ? std::min(even, CHUNK_MAX / 2) : even;
     size_t open = 0, filled = 0;
     for(size_t blk = 0; blk < nblocks; ++blk){
@@ -184,7 +196,11 @@ struct Team {
       if(s * s > target){
         if(filled) chunks.push_back({open, blk, 0, SIZE_MAX, true, true});
         const size_t k = std::min(s, (s * s + target - 1) / target);
-        for(size_t q = 0; q < k; ++q) chunks.push_back({blk, blk + 1, s * q / k, s * (q + 1) / k, q == 0, q + 1 == k});
+        for(size_t q = 0; q < k; ++q){
+          for(size_t p = 0; p < split; ++p){
+            chunks.push_back({blk, blk + 1, s * q / k, s * (q + 1) / k, q == 0, q + 1 == k, s * p / split, s * (p + 1) / split});
+          }
+        }
         open = blk + 1;
         filled = 0;
       } else {
@@ -230,11 +246,18 @@ struct Team {
     }
     isum.reset(new std::atomic<uint64_t>[c.out.size()]());
     icnt.reset(new std::atomic<uint64_t>[c.out.size()]());
+    rsum.reset(new std::atomic<uint64_t>[c.out.size()]());
+    rcnt.reset(new std::atomic<uint64_t>[c.out.size()]());
     split_cell.assign(c.out.size(), 0);
+    rsplit_cell.assign(c.out.size(), 0);
     for(const Chunk &ck : chunks){
       if(ck.head && ck.last) continue;
       has_split = true;
       for(size_t k = c.block_start[ck.b0]; k < c.block_start[ck.b1]; ++k) split_cell[k] = 1;
+      if(ck.j0 > 0 || ck.j1 < c.block_start[ck.b1] - c.block_start[ck.b0]){
+        has_rsplit = true;
+        for(size_t k = c.block_start[ck.b0]; k < c.block_start[ck.b1]; ++k) rsplit_cell[k] = 1;
+      }
     }
   }
 
@@ -272,6 +295,9 @@ struct Team {
   std::unique_ptr<std::atomic<uint64_t>[]> isum, icnt;  // receiver rank sums and counts of the columns of split blocks (multi: all)
   std::vector<char> split_cell;        // the cell's block is cut into row ranges
   bool has_split = false;
+  std::unique_ptr<std::atomic<uint64_t>[]> rsum, rcnt;  // sender rank sums and counts of the rows of blocks cut into column ranges
+  std::vector<char> rsplit_cell;       // the cell's block is cut into column ranges
+  bool has_rsplit = false;
 };
 
 // Memory mode: a thread's strip of the TILE columns of tile column J of a block for rows [i0, i1), column-major, made from whole

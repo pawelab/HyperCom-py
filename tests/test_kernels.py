@@ -351,6 +351,28 @@ def test_gpu_build_falls_back(fixture_steps, memory_gb, monkeypatch):
     assert np.array_equal(want[0], got[0], equal_nan=True) and np.array_equal(want[1], got[1], equal_nan=True)
 
 
+def test_memory_mode_on_card(fixture_steps, monkeypatch):
+    """On the GPU memory mode is chosen when its tiles fit on the card and exact mode's F blocks do not; never on the CPU, never when
+    F fits, and not with HYPERCOM_GPU_MEMORY_MODE=0"""
+    from hypercom import kernel_sweep
+    inf_mat, meta = fixture_steps["inf_mat"], fixture_steps["metadata"]
+    samples = meta["sample"].astype(object)
+    sizes = samples[samples != "gene"].value_counts().to_numpy().astype(np.int64)
+    tiles = -(-sizes // 8)
+    f_bytes = 8 * int((sizes ** 2).sum())
+    lam_bytes = 384 * int((tiles * (tiles + 1) // 2).sum())
+    assert lam_bytes < f_bytes
+    monkeypatch.setattr(kernel_sweep, "RESERVE", 0)
+    monkeypatch.setenv("HYPERCOM_GPU_CHUNK", "0")
+    for budget, backend, want in [(lam_bytes, "gpu", "memory"), (lam_bytes, "auto", "memory"), (lam_bytes, "cpu", "exact"),
+                                  (f_bytes, "gpu", "exact"), (lam_bytes - 1, "gpu", "exact")]:
+        monkeypatch.setattr(kernel_gpu, "gpu_budget", lambda b=budget: b)
+        assert kernel.choose_kernel(inf_mat, meta, None, False, backend).type == want
+    monkeypatch.setattr(kernel_gpu, "gpu_budget", lambda: lam_bytes)
+    monkeypatch.setenv("HYPERCOM_GPU_MEMORY_MODE", "0")
+    assert kernel.choose_kernel(inf_mat, meta, None, False, "gpu").type == "exact"
+
+
 @needs_gpu
 @pytest.mark.parametrize("pass_method", ["fine4", "brank", "fine3", "fine", "pool"])
 @pytest.mark.parametrize("host, chunk, pool", [("0", 0, 0), ("1", 0, 0), ("1p", 0, 0), ("1", 1 << 16, 1 << 14)])

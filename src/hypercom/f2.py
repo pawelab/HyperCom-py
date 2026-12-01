@@ -215,13 +215,24 @@ def lambda_blocks_gpu(inf_mat, layout, p=KEY_BITS):
     return Lambda(None, base, toff, D, p, kernel.cell_pairs(layout.sizes), gpu_words=words, size=total + SLACK)
 
 
-def check_connected(inf_mat, exact):
-    """Stop unless the hypergraph of a factored influence matrix is connected (memory mode cannot take the log of influence 0)"""
+def node_components(inf_mat):
+    """The connected part of each node of a factored influence matrix's hypergraph"""
     H = scipy.sparse.csr_matrix(inf_mat.H)
     N, E = H.shape
     G = scipy.sparse.bmat([[None, H], [H.T, None]])
     n_comp, label = scipy.sparse.csgraph.connected_components(G, directed=False)
-    label = label[:N]
+
+    return label[:N]
+
+
+def is_connected(inf_mat):
+    return len(np.unique(node_components(inf_mat))) == 1
+
+
+def check_connected(inf_mat, exact):
+    """Stop unless the hypergraph of a factored influence matrix is connected (memory mode cannot take the log of influence 0)"""
+    label = node_components(inf_mat)
+    N = len(label)
     if len(np.unique(label)) > 1:
         outside = int(np.sum(label != label[0]))
         raise ValueError(f"memory mode needs a connected hypergraph, but {outside} of its {N} nodes have no path to the others (influence "

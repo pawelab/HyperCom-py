@@ -149,6 +149,22 @@ def gpu_available():
         return False
 
 
+def memory_mode_on_card(sizes):
+    """Whether memory mode's tiles fit on the GPU where exact mode's F blocks do not (as kernel_sweep.Store keeps them): exact mode
+    then streams F over PCIe for every pass, memory mode scores from the card (A100 80 GB, 100k one sample: 57.4 min exact, 24.6 min
+    memory mode; order, p-values and calls the same). HYPERCOM_GPU_MEMORY_MODE=0 keeps exact mode"""
+    if os.environ.get("HYPERCOM_GPU_MEMORY_MODE", "") == "0":
+        return False
+    from hypercom import kernel_sweep
+    sizes = np.asarray(sizes, dtype=np.int64)
+    tiles = -(-sizes // 8)
+    f_bytes = 8 * int((sizes ** 2).sum())
+    lam_bytes = 384 * int((tiles * (tiles + 1) // 2).sum())
+    room = gpu_budget() - kernel_sweep.RESERVE - 4 * kernel_sweep.chunk_bytes()
+
+    return f_bytes > room and lam_bytes <= room
+
+
 def gpu_budget():
     free, total = cp.cuda.runtime.memGetInfo()
     pool = cp.get_default_memory_pool()

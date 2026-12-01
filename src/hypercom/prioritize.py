@@ -163,7 +163,8 @@ def prioritize_lr(lrs: pd.DataFrame, adj, inf_mat, metadata: pd.DataFrame, *, we
         warnings.warn(f"{int((~in_graph).sum())} interactions of lrs have genes that are not nodes of inf_mat (not connected to the rest "
                       "of the hypergraph) and are left out")
         lrs = lrs.loc[in_graph].reset_index(drop=True)
-    kern = kernel.choose_kernel(inf_mat, metadata, memory_gb, verbose)
+    backend = score.choose_backend(backend)
+    kern = kernel.choose_kernel(inf_mat, metadata, memory_gb, verbose, backend)
     cached = None
     if resume and outdir is not None:
         cached = cache_step.open_cache(os.path.join(outdir, "cache"), adj, inf_mat, metadata, kern.type)
@@ -173,7 +174,6 @@ def prioritize_lr(lrs: pd.DataFrame, adj, inf_mat, metadata: pd.DataFrame, *, we
         else:
             background = generate_background_lrs(lrs, metadata, rng=np.random.default_rng(seed))
     threads = utils.get_threads(threads)
-    backend = score.choose_backend(backend)
     if verbose:
         print(f"Scoring {len(lrs)} ligand-receptor pairs" + (f" and screening {len(background)} background pairs" if significance else "")
               + f" on {threads} thread{'s' if threads > 1 else ''}")

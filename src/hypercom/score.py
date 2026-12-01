@@ -286,7 +286,7 @@ def score_hypercom(inf_mat, metadata, ligand=None, receptors=None, threads=None,
         receptors = [receptors]
     if receptors is not None and len(receptors) == 0:
         raise ValueError("receptors must name at least one gene")
-    kern = kernel.choose_kernel(inf_mat, metadata, memory_gb, verbose)
+    kern = kernel.choose_kernel(inf_mat, metadata, memory_gb, verbose, backend)
     layout = make_layout(inf_mat, metadata, threads, kern, backend)
     if ligand is None:
         sender, receiver = score_grids(inf_mat, layout, [None], [None], threads, backend)

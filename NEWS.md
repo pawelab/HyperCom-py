@@ -32,3 +32,8 @@ p_adj and order (priorities to the last bit, but for R's exp rounding 1 in ~2,00
 * **GPU parameters from the card** (compute capability 8.0 or newer, RTX 30 series / A100 on): shared-memory bucket tables in whole
   32 KB steps of a block's shared memory (96 KB on RTX 30-50 cards, as tuned on the RTX 5070 Ti; 160 KB A100, 224 KB H100), L2
   slices half the L2 cache; older cards run on the CPU.
+* **Memory mode on the GPU when exact scoring would not fit the card**: with the GPU backend, memory mode is chosen when its tiles
+  fit on the card and the exact F blocks do not, even when host memory allows exact scoring (F would stream over PCIe for every
+  pass). 100k cells in one sample on an A100 80 GB: 24.6 min against 57.4; 50k on an RTX 5070 Ti 16 GB: 4.5 min against 12.5.
+  Order, p-values, p_adj and calls the same; priorities as in memory mode (estimated within ~1e-9 unless `exact_priority=True`).
+  `HYPERCOM_GPU_MEMORY_MODE=0` keeps exact scoring.

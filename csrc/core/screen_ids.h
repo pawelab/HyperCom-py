@@ -10,7 +10,7 @@
 namespace hc {
 
 // Bucket ids kept across calls (keep_ids): one buffer per team, grown when a call needs more, freed by release. The host owns one
-// (R: one per session, for screen_release_cpp); a call that keeps ids must not run while another uses the same ScreenIds
+// (for example one per session); a call that keeps ids must not run while another uses the same ScreenIds
 class ScreenIds {
  public:
   // Team t's buffer of at least total ids

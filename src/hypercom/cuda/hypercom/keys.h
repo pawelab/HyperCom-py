@@ -24,6 +24,9 @@ typedef long long i64;
 namespace hc {
 typedef uint64_t u64;
 typedef int64_t i64;
+#if !defined(_MSC_VER) || defined(__clang__)
+__extension__ typedef unsigned __int128 u128;  // __extension__ keeps -pedantic quiet
+#endif
 }
 #endif
 
@@ -36,7 +39,7 @@ HC_HD u64 umulhi(u64 a, u64 b){
 #elif defined(_MSC_VER) && !defined(__clang__)
   return __umulh(a, b);
 #else
-  return (u64) (((unsigned __int128) a * b) >> 64);
+  return (u64) (((u128) a * b) >> 64);
 #endif
 }
 

@@ -41,7 +41,7 @@ size_t lambda_layout(const int *cell, size_t ncell, const int *sample, size_t N,
 }
 
 size_t sample_blocks_count(const int *sample, size_t n){
-  return sample_blocks(sample, n).size();
+  return hc::detail::sample_blocks(sample, n).size();
 }
 
 void influence_lambda(const HSlots &H, const double *rs, const double *delta, const double *Z, double r, const int *cell, size_t ncell,

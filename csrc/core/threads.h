@@ -1,4 +1,4 @@
-// threads.h: the worker threads of the kernels (score_grids.cpp, screen_grids.cpp, influence.cpp)
+// threads.h: the worker threads of the kernels (score.h, screen.h, influence.h)
 //
 // The calling thread does no kernel work: it starts the workers, then waits for them and asks the host (R or Python) every POLL_MS
 // whether the user has interrupted (Ctrl-C, Esc), through the host's InterruptFn, which only the host's main thread may call. A worker
@@ -45,7 +45,7 @@ void lower_thread_priority();
 // The host's check at most every POLL_MS, for work that runs on the calling thread between its units
 class Poll {
  public:
-  explicit Poll(InterruptFn check) : check(check) {}
+  explicit Poll(InterruptFn fn) : check(fn) {}
 
   bool operator()(){
     const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
@@ -66,18 +66,18 @@ class Stop {
   std::atomic<bool> failed{false};
   const InterruptFn check;              // the host's interrupt check, asked by run_threads' waiting thread
 
-  explicit Stop(InterruptFn check) : check(check) {}
+  explicit Stop(InterruptFn fn) : check(fn) {}
 
   // In a worker's catch(...): records the exception being handled if it is the first failure
   void caught() noexcept {
     try {
       throw;
     } catch(const std::bad_alloc &){
-      set("not enough memory", true);
+      set("not enough memory; use fewer threads or close other programs", true);
     } catch(const std::exception &e){
       set(e.what());
     } catch(...){
-      set("unknown error");
+      set("internal error (an unknown exception), please report at https://github.com/pawelab/HyperCom/issues");
     }
   }
 
@@ -86,7 +86,7 @@ class Stop {
     out_of_memory = memory;
     try {
       message = msg;
-    } catch(...){}
+    } catch(...){}                      // noexcept: without memory for the text, failed is still set
   }
 
   // Calling thread only
@@ -119,7 +119,7 @@ const unsigned SPIN = 100;              // busy-wait rounds before a thread wait
 // unwinds to run_threads.
 class Barrier {
  public:
-  explicit Barrier(size_t n) : n(n) {}
+  explicit Barrier(size_t members) : n(members) {}
 
   bool wait(const std::atomic<bool> &failed){
     const size_t ph = phase.load(std::memory_order_acquire);
@@ -168,7 +168,7 @@ template <class Fn> void run_threads(size_t n, Stop &stop, Fn fn){
     for(size_t k = 0; k < n; ++k) pool.emplace_back(body, k);
   } catch(...){
     char msg[64];
-    std::snprintf(msg, sizeof msg, "could not start %d threads", (int) n);
+    std::snprintf(msg, sizeof msg, "could not start %d threads; use fewer threads", (int) n);
     stop.set(msg);
   }
   {

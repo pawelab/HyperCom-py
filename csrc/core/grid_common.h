@@ -1,6 +1,6 @@
-// grid_common.h: what the grid kernels (score_grids.cpp, screen_grids.cpp) and the blocks made for them (influence.cpp) share: the
-// within-sample blocks of the cell x cell grids, the grid entries Q and their order-preserving keys, the SSE control word the worker
-// threads take over, and the checks of the arguments (they throw std::invalid_argument; the host turns it into its own error)
+// grid_common.h: what the grid kernels (score.h, screen.h) and the blocks made for them (influence.h) share: the within-sample blocks
+// of the cell x cell grids, the grid entries Q and their order-preserving keys, the SSE control word the worker threads take over,
+// and the checks of the arguments (they throw std::invalid_argument; the host turns it into its own error). Internals: hc::detail.
 #ifndef HYPERCOM_GRID_COMMON_H
 #define HYPERCOM_GRID_COMMON_H
 
@@ -20,6 +20,9 @@
 #include "f2.h"
 #include "keys.h"
 
+namespace hc {
+namespace detail {
+
 // A row's rank sum adds at most (cells of its sample) ranks below K (all within-sample entries): it fits uint64 while their product
 // stays below this, 2^63 less a margin
 const double RANK_SUM_MAX = 9.2e18;
@@ -27,10 +30,11 @@ const uint16_t SKIP = 0xFFFF;           // bucket id of a skipped entry (the dia
 const size_t IDS_MAX = 65533;           // at most this many buckets, so the ids 0..nb + 1 (with the two catch-alls) stay below SKIP
 const size_t SAMPLE_STEP = 61;          // bucket bounds from every 61st entry of a block (or a sparser step for big grids)
 const uint64_t SIGN = (uint64_t) 1 << 63;  // memory mode: flips a key's int64 to an order-preserving uint64
-// The bits of +Inf shifted left by one: the shifted bits of NaN lie above, those of 0 wrap to the top
-const uint64_t INF_SHIFTED = (uint64_t) 0x7FF0000000000000ULL << 1;
 
-// The SSE control word (rounding, denormals) of the calling thread, given to the workers so that Q's divisions round as R's would
+// The errors' advice when memory mode cannot take the data (the host may append its own memory argument)
+const char *const EXACT_ADVICE = "use the exact kernels (give more memory)";
+
+// The SSE control word (rounding, denormals) of the calling thread, given to the workers so that Q's divisions round as on it
 inline unsigned get_mxcsr(){
 #ifdef HYPERCOM_X86
   return _mm_getcsr();
@@ -57,8 +61,6 @@ inline uint64_t sortable_key(double v){
   std::memcpy(&u, &v, sizeof u);
   return (u >> 63) ? ~u : (u | ((uint64_t) 1 << 63));
 }
-
-// flip_key (sortable_key on a value's bits) and zero_or_nan: keys.h, shared with the GPU kernels
 
 inline int bit_width(uint64_t x){
   return x ? 64 - hc::clz64(x) : 0;
@@ -88,12 +90,15 @@ inline void make_q(const double *a, double bj, const double *f, size_t m, double
   for(; k < m; ++k) q[k] = (a[k] * bj) / f[k];
 }
 
-// The cells of each within-sample block, by their position 0..n-1: samples ascending (ids >= 1, checked by the caller), empty
-// samples skipped, the cells of a sample in the given order. The blocks F[cells, cells] follow one another column-major in
-// this order.
+// The cells of each within-sample block, by their position 0..n-1: samples ascending (ids 1..n, checked by the caller with
+// check_samples; checked here too), empty samples skipped, the cells of a sample in the given order. The blocks F[cells, cells]
+// follow one another column-major in this order.
 inline std::vector<std::vector<int>> sample_blocks(const int *sample, size_t n){
   int n_samples = 0;
-  for(size_t k = 0; k < n; ++k) n_samples = std::max(n_samples, sample[k]);
+  for(size_t k = 0; k < n; ++k){
+    if(sample[k] < 1 || (size_t) sample[k] > n) throw std::invalid_argument("sample ids must be whole numbers from 1 to the number of cells");
+    n_samples = std::max(n_samples, sample[k]);
+  }
   std::vector<std::vector<int>> members(n_samples);
   for(size_t k = 0; k < n; ++k) members[sample[k] - 1].push_back((int) k);
   members.erase(std::remove_if(members.begin(), members.end(), [](const std::vector<int> &m){ return m.empty(); }), members.end());
@@ -101,10 +106,12 @@ inline std::vector<std::vector<int>> sample_blocks(const int *sample, size_t n){
   return members;
 }
 
-// Throws (what: the error's prefix) unless every sample id is a positive integer
+// Throws (what: the error's prefix) unless every sample id is in 1..n (n cells: at most n samples)
 inline void check_samples(const int *sample, size_t n, const char *what){
   for(size_t k = 0; k < n; ++k){
-    if(sample[k] < 1) throw std::invalid_argument(std::string(what) + ": sample ids must be positive integers");
+    if(sample[k] < 1 || (size_t) sample[k] > n){
+      throw std::invalid_argument(std::string(what) + ": sample ids must be whole numbers from 1 to the number of cells");
+    }
   }
 }
 
@@ -114,26 +121,32 @@ inline void check_samples(const int *sample, size_t n, const char *what){
 inline void check_lambda(size_t nbytes, size_t nbase, const double *toff, size_t ntoff, const double *D, size_t nD, const double *A,
                          size_t nA, const double *B, size_t nB, const std::vector<size_t> &sizes, size_t n, int p, const char *what){
   const std::string w(what);
-  if(p < 0 || p > 52) throw std::invalid_argument(w + ": p must be in 0..52");
-  if(nD != n) throw std::invalid_argument(w + ": one D per cell");
+  if(p < 0 || p > f2::KEY_BITS_MAX) throw std::invalid_argument(w + ": p must be from 0 to 48 (the default is 44)");
+  if(nD != n) throw std::invalid_argument(w + ": D needs one value per cell");
   for(size_t k = 0; k < n; ++k){
-    if(!(D[k] > 0) || !std::isfinite(D[k])) throw std::invalid_argument(w + ": D must be positive and finite");
+    if(!(D[k] > 0) || !std::isfinite(D[k])) throw std::invalid_argument(w + ": D (each cell's row sum in the adjacency) must be positive and finite");
   }
   for(size_t k = 0; k < nA; ++k){
-    if(!(A[k] > 0) || !std::isfinite(A[k])) throw std::invalid_argument(w + ": A must be positive and finite in memory mode");
+    if(!(A[k] > 0) || !std::isfinite(A[k])) throw std::invalid_argument(w + ": memory mode needs every value of A to be positive and finite; " + EXACT_ADVICE);
   }
   for(size_t k = 0; k < nB; ++k){
-    if(!(B[k] > 0) || !std::isfinite(B[k])) throw std::invalid_argument(w + ": B must be positive and finite in memory mode");
+    if(!(B[k] > 0) || !std::isfinite(B[k])) throw std::invalid_argument(w + ": memory mode needs every value of B to be positive and finite; " + EXACT_ADVICE);
   }
   const size_t nblocks = sizes.size();
-  if(nbase != nblocks || ntoff != nblocks) throw std::invalid_argument(w + ": lambda does not match the samples");
+  if(nbase != nblocks || ntoff != nblocks){
+    throw std::invalid_argument(w + ": the memory-mode data (lambda) were made for other samples; make them again for these cells");
+  }
   for(size_t blk = 0; blk < nblocks; ++blk){
     const double T = std::ceil((double) sizes[blk] / f2::TILE);
     if(!(toff[blk] >= 0) || toff[blk] != std::floor(toff[blk]) ||
        toff[blk] + (double) f2::TILE_BYTES * (T * (T + 1) / 2) + f2::SLACK > (double) nbytes){
-      throw std::invalid_argument(w + ": lambda's tiles do not fit its bytes");
+      throw std::invalid_argument(w + ": the memory-mode data (lambda) are shorter than these samples need; make them again for these "
+                                      "cells");
     }
   }
 }
+
+}  // namespace detail
+}  // namespace hc
 
 #endif

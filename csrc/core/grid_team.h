@@ -1,6 +1,6 @@
 // grid_team.h: the grid kernel's limits and tuning knobs, the cells and value buckets of the grids, the buffers a team of threads
 // shares (Team: the team scores one grid at a time, its members split each stage into chunks or buckets taken one at a time and
-// meet at barriers; the leader, member 0, does what is done once per grid) and each thread's own (Work). Included by score_grids.cpp.
+// meet at barriers; the leader, member 0, does what is done once per grid) and each thread's own (Work). Included by score.h.
 #ifndef HYPERCOM_GRID_TEAM_H
 #define HYPERCOM_GRID_TEAM_H
 
@@ -12,6 +12,8 @@
 #include "grid_common.h"
 #include "threads.h"
 
+namespace hc {
+namespace detail {
 namespace {
 
 // Hard limits
@@ -22,14 +24,17 @@ static_assert(IDS_MAX + 1 < SKIP, "equal-count bucket ids must stay below SKIP")
 static_assert(NARROW_BITS == 8 * 6, "a 6-byte pool slot holds 48 key bits");
 // Ranks are uint32. A grid of LOCAL_FROM entries or more (run stores only) keeps each rank counted from its bucket's first and adds
 // the bucket's start (64-bit) when reading it, so a bucket holds at most BUCKET_MAX entries. A chunk holds fewer than CHUNK_MAX
-// entries, so its per-bucket counts (uint32) cannot wrap, and a slab-stored grid (one chunk) keeps global ranks. The three macros are
-// test-only knobs: test builds lower them (-DHYPERCOM_LOCAL_FROM=0 -DHYPERCOM_BUCKET_MAX=... -DHYPERCOM_CHUNK_MAX=...) so that small
-// grids take the paths of huge ones; a release build leaves them at these values.
+// entries, so its per-bucket counts (uint32) cannot wrap, and a slab-stored grid (one chunk) keeps global ranks. The four macros
+// (with HYPERCOM_GRID_MAX) are test-only knobs: test builds lower them (-DHYPERCOM_LOCAL_FROM=0 -DHYPERCOM_BUCKET_MAX=... and so on)
+// so that small grids take the paths of huge ones and reach the limits' errors; a release build leaves them at these values.
 #ifndef HYPERCOM_LOCAL_FROM
 #define HYPERCOM_LOCAL_FROM 0xFFFFFFFFu
 #endif
 #ifndef HYPERCOM_BUCKET_MAX
 #define HYPERCOM_BUCKET_MAX 0xFFFFFFFFu
+#endif
+#ifndef HYPERCOM_GRID_MAX
+#define HYPERCOM_GRID_MAX ((size_t) 1 << 52)
 #endif
 #ifndef HYPERCOM_CHUNK_MAX
 #define HYPERCOM_CHUNK_MAX 0xFFFFFFFFu
@@ -37,9 +42,10 @@ static_assert(NARROW_BITS == 8 * 6, "a 6-byte pool slot holds 48 key bits");
 const size_t LOCAL_FROM = HYPERCOM_LOCAL_FROM;
 const size_t BUCKET_MAX = HYPERCOM_BUCKET_MAX;
 const size_t CHUNK_MAX = HYPERCOM_CHUNK_MAX;
-const size_t GRID_MAX = (size_t) 1 << 52;  // entries of a grid: R's longest vector; ranks and their count exact as doubles
-const char *const BUCKET_ERROR = "more than 2^32 - 1 entries fall in one value bucket (a sample far bigger than memory allows, or "
-                                 "very many equal values)";
+const size_t GRID_MAX = HYPERCOM_GRID_MAX;  // entries of a grid: R's longest vector; ranks and their count exact as doubles
+// A value bucket holds more than BUCKET_MAX entries (2^32 - 1: a sample far bigger than memory allows, or very many equal values)
+const char *const BUCKET_ERROR = "too many entries of one grid have nearly the same value to rank them; split the cells into smaller "
+                                 "samples";
 static_assert(LOCAL_FROM <= UINT32_MAX && BUCKET_MAX <= UINT32_MAX && CHUNK_MAX <= UINT32_MAX && CHUNK_MAX >= 4,
               "ranks and bucket counts are uint32");
 
@@ -49,7 +55,7 @@ static_assert(LOCAL_FROM <= UINT32_MAX && BUCKET_MAX <= UINT32_MAX && CHUNK_MAX 
 #define HYPERCOM_CACHE_BUDGET ((size_t) 24 << 20)
 #endif
 const size_t CACHE_BUDGET = HYPERCOM_CACHE_BUDGET;  // team buffers that may be in flight at once (grid_bytes); a bigger grid gets all
-                                                    // threads. R reads it and grid_bytes' 10 B per entry from kernel_constants_cpp
+                                                    // threads. The hosts read it and grid_bytes' 10 B per entry from kernel_constants()
 const int B1_MIN = 11, B1_MAX = 14;     // equal width: b1 grows with the grid between these
 const int FILL_BITS = 8;                // equal width: about 2^8 entries per bucket (b1 = bit width of the entries - 8)
 const int RANK_SAMPLE_BITS = 22;        // bucket bounds from every SAMPLE_STEP-th entry of a block, or every (K >> 22)-th (odd) when
@@ -159,17 +165,18 @@ struct Chunk {
   size_t j0 = 0, j1 = SIZE_MAX;
 };
 
-// Work units. With one per thread, a thread the OS moves to a slower core holds up every barrier; more row ranges alone did not help
-// exact scoring (2026-11-30), as shorter runs of F's columns cost what the balance gains. So exact scoring keeps a row range per
-// thread and cuts each row range of a big block into SPLIT_EXACT column ranges; memory mode makes STRIPS_MEMORY times as many chunks
-// and cuts each row range of a big block into SPLIT_MEMORY column ranges. A column range's row sums are added up in the team's
-// rsum / rcnt and divided after the sums, as split columns already are. Structure, not this machine's caches: measured 2026-12-01
-// (CPU round), barrier waits 15-19 % to 4-7 % of thread time, scores bit for bit the same
+// Work units. With one per thread, a thread the OS moves to a slower core holds up every barrier, so the threads take more, smaller
+// units. More row ranges alone do not help exact scoring (shorter runs of F's columns cost what the balance gains), so exact scoring
+// keeps a row range per thread and cuts each row range of a big block into SPLIT_EXACT column ranges; memory mode makes STRIPS_MEMORY
+// times as many chunks and cuts each row range of a big block into SPLIT_MEMORY column ranges. A column range's row sums are added up
+// in the team's rsum / rcnt and divided after the sums, as split columns already are. The cut is structure, not tuned to one
+// computer's caches, and the scores do not depend on it.
 const size_t SPLIT_EXACT = 4, STRIPS_MEMORY = 4, SPLIT_MEMORY = 2;
 
 // A team of threads scores one grid at a time. The blocks are cut into chunks of about cap / size entries (memory mode: a
-// STRIPS_MEMORY-th of that): runs of whole blocks, or row ranges of a big block, each cut into column ranges; a chunk's entries are in position order (column by column, the chunk's rows of
-// each). When the whole call has one thread, the team appends each entry to its bucket's list of slabs in one pass.
+// STRIPS_MEMORY-th of that): runs of whole blocks, or row ranges of a big block, each cut into column ranges; a chunk's entries are
+// in position order (column by column, the chunk's rows of each). When the whole call has one thread, the team appends each entry
+// to its bucket's list of slabs in one pass.
 // Otherwise a first pass counts each chunk's entries per bucket and a second puts them in place, so a bucket is one run of
 // the pool holding its chunks' entries in order, with no slack: smaller, and faster when several threads share the memory.
 // Each chunk is a sum unit. Its rows' sender sums and, for whole blocks, its columns' receiver sums are complete in it; the row
@@ -178,12 +185,12 @@ const size_t SPLIT_EXACT = 4, STRIPS_MEMORY = 4, SPLIT_MEMORY = 2;
 // Every entry's bucket is stored (2 bytes). Keys take 8 bytes, except in big grids (above the cache budget) on several
 // threads: these keep the key bits of a bucket in 6 bytes (at most 48 bits; the catch-alls, and any wider bucket, keep 8 in
 // ext), 8 bytes per entry in all, and their buckets hold equal counts, so each sorts in L2 while the threads share L3. A big grid
-// in passes > 1 (multi) stores no bucket ids and keeps the keys of one range of buckets at a time: cap6 6-byte slots, about cap / passes
-// plus an eighth for a range cut at a bucket's edge.
+// in passes > 1 (multi) stores no bucket ids and keeps the keys of one range of buckets at a time: pass_cap 6-byte slots, about
+// cap / passes plus an eighth for a range cut at a bucket's edge.
 struct Team {
-  Team(const Cells &c, size_t size, bool alone, size_t passes) : size(size), bar(size), step(std::max(SAMPLE_STEP, (c.cap >> RANK_SAMPLE_BITS) | 1)),
+  Team(const Cells &c, size_t members, bool alone, size_t passes) : size(members), bar(members), step(std::max(SAMPLE_STEP, (c.cap >> RANK_SAMPLE_BITS) | 1)),
                                                                  a(c.out.size()), b(c.out.size()), ka(c.LamT ? c.out.size() : 0),
-                                                                 kb(c.LamT ? c.out.size() : 0), lo(size), hi(size) {
+                                                                 kb(c.LamT ? c.out.size() : 0), lo(members), hi(members) {
     // a chunk holds at most 2 x target entries (a run of blocks) or target + s (rows of a block of s cells): only a grid of CHUNK_MAX
     // entries or more needs smaller chunks, so smaller grids are cut as before (one thread: one chunk, slabs)
     const bool memory = c.LamT != nullptr;
@@ -232,8 +239,8 @@ struct Team {
       cnt.resize(nchunks * nbmax);
       tot.resize(nbmax);
       if(multi){
-        cap6 = c.cap / passes + std::min(c.cap / (PASS_SLACK_DIV * passes), PASS_SLACK_MAX) + 1;
-        pool6.reset(new char[cap6 * 6 + f2::SLACK]);
+        pass_cap = c.cap / passes + std::min(c.cap / (PASS_SLACK_DIV * passes), PASS_SLACK_MAX) + 1;
+        pool6.reset(new char[pass_cap * 6 + f2::SLACK]);
         hist.resize(size);
         msum.assign(2 * c.out.size(), 0);
       } else if(big){
@@ -266,11 +273,12 @@ struct Team {
   const size_t step;                   // sample every step-th entry of each block
   std::atomic<size_t> next_count{0}, next_split{0}, next_place{0}, next_bucket{0}, next_sum{0};
   size_t g = 0, nbmax, stride;
-  int l = 0, r = 0, bucket_bits;        // bucket_bits: b1 of equal-width buckets before the key range is known
+  int lig = 0, rec = 0;                // the grid's column of A and row of B; both negative for the network grid
+  int bucket_bits;                     // b1 of equal-width buckets before the key range is known
   bool slabbed, big;                   // big: runs of 6-byte keys with equal-count buckets (a grid above the cache budget on threads)
   bool local;                          // ranks counted from the bucket's first (a grid of LOCAL_FROM entries or more)
   bool multi = false;                  // a big grid in passes: ranges of buckets in turn, each entry's bucket recomputed (no ids)
-  size_t cap6 = 0;                     // multi: entries pool6 holds
+  size_t pass_cap = 0;                 // multi: entries pool6 holds
   std::vector<size_t> ranges;          // multi: bucket range r is [ranges[r], ranges[r + 1])
   std::vector<uint64_t> kmin, kend;    // multi: range r's keys are [kmin[r], kend[r]) (kend 0: no upper end)
   std::vector<uint64_t> msum;          // multi: sender rank sum and count of each position side by side, over the passes
@@ -337,5 +345,7 @@ struct Work {
 };
 
 }  // namespace
+}  // namespace detail
+}  // namespace hc
 
 #endif

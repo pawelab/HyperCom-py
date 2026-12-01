@@ -1,6 +1,6 @@
 // grid_place.h: the entries of a grid put into their buckets and ranked. One thread appends them to slab lists; a team counts its
 // chunks' entries per bucket, turns the counts into offsets and places each chunk's entries (chunks, buckets and ranking units each
-// taken by one member at a time, barriers between the stages). Included by score_grids.cpp.
+// taken by one member at a time, barriers between the stages). Included by score.h.
 #ifndef HYPERCOM_GRID_PLACE_H
 #define HYPERCOM_GRID_PLACE_H
 
@@ -10,6 +10,8 @@
 #include <emmintrin.h>
 #endif
 
+namespace hc {
+namespace detail {
 namespace {
 
 // One thread: Q of each entry in position order, appended to its bucket's list of slabs. Kept out of line like pull_slabs and
@@ -119,13 +121,9 @@ void split_buckets(Team &tm, size_t NB){
   }
 }
 
-// Second pass over chunk ch: the low key bits of each entry to its place in its bucket (a grid that fits the cache)
-void place_chunk_ids(const Cells &c, Team &tm, const Buckets &bk, size_t ch, Work &w){
+// Second pass over chunk ch: fn(d, key) for each entry not skipped, in position order, with its bucket d from the first pass
+template <class Fn> void each_placed(const Cells &c, Team &tm, size_t ch, Work &w, Fn fn){
   const Chunk &ck = tm.chunks[ch];
-  const uint32_t *cnt = tm.cnt.data() + ch * tm.stride;
-  size_t *at = w.at.data();
-  for(size_t d = 0; d < bk.nb + 2; ++d) at[d] = w.start[d] + cnt[d];
-  uint64_t *pool = tm.pool.get();
   for(size_t blk = ck.b0; blk < ck.b1; ++blk){
     const size_t s = c.block_start[blk + 1] - c.block_start[blk], i0 = ck.i0, m = std::min(ck.i1, s) - i0;
     for(size_t jj = std::min(ck.j0, s), j1 = std::min(ck.j1, s); jj < j1; ++jj){
@@ -134,16 +132,24 @@ void place_chunk_ids(const Cells &c, Team &tm, const Buckets &bk, size_t ch, Wor
       for(size_t i = 0; i < m; ++i){
         const size_t d = bc[i];
         if(d == SKIP) continue;
-        pool[at[d]++] = bk.low_bits<false>(col.kk ? col.kk[i] : sortable_key(col.q[i]), d);
+        fn(d, col.kk ? col.kk[i] : sortable_key(col.q[i]));
       }
     }
   }
 }
 
+// Second pass over chunk ch: the low key bits of each entry to its place in its bucket (a grid that fits the cache)
+void place_chunk_ids(const Cells &c, Team &tm, const Buckets &bk, size_t ch, Work &w){
+  const uint32_t *cnt = tm.cnt.data() + ch * tm.stride;
+  size_t *at = w.at.data();
+  for(size_t d = 0; d < bk.nb + 2; ++d) at[d] = w.start[d] + cnt[d];
+  uint64_t *pool = tm.pool.get();
+  each_placed(c, tm, ch, w, [&](size_t d, uint64_t key){ pool[at[d]++] = bk.low_bits<false>(key, d); });
+}
+
 // Second pass over chunk ch of a big grid: the kept key bits of each entry to its place in its bucket, 6 bytes in pool6 or 8 in
 // ext (sbase / swide)
 template <bool TABLE> void place_chunk_six(const Cells &c, Team &tm, const Buckets &bk, size_t ch, Work &w){
-  const Chunk &ck = tm.chunks[ch];
   const uint32_t *cnt = tm.cnt.data() + ch * tm.stride;
   const size_t NB = bk.nb + 2;
   size_t *at = w.at.data();
@@ -151,20 +157,11 @@ template <bool TABLE> void place_chunk_six(const Cells &c, Team &tm, const Bucke
   const char *wide = tm.swide.data();
   char *pool = tm.pool6.get();
   uint64_t *ext = tm.ext.data();
-  for(size_t blk = ck.b0; blk < ck.b1; ++blk){
-    const size_t s = c.block_start[blk + 1] - c.block_start[blk], i0 = ck.i0, m = std::min(ck.i1, s) - i0;
-    for(size_t jj = std::min(ck.j0, s), j1 = std::min(ck.j1, s); jj < j1; ++jj){
-      const Column col = column_values(c, tm, w, blk, jj, i0, m);
-      const uint16_t *bc = tm.bucket.data() + c.block_off[blk] + jj * s + i0;
-      for(size_t i = 0; i < m; ++i){
-        const size_t d = bc[i];
-        if(d == SKIP) continue;
-        const uint64_t low = bk.low_bits<TABLE>(col.kk ? col.kk[i] : sortable_key(col.q[i]), d);
-        if(wide[d]) ext[at[d]++] = low;
-        else put48(pool + 6 * at[d]++, low);
-      }
-    }
-  }
+  each_placed(c, tm, ch, w, [&](size_t d, uint64_t key){
+    const uint64_t low = bk.low_bits<TABLE>(key, d);
+    if(wide[d]) ext[at[d]++] = low;
+    else put48(pool + 6 * at[d]++, low);
+  });
 }
 
 // place_chunk_six with cache-line write-combining (x86). Each narrow bucket's buffer holds the bytes of the 64-byte line of pool6
@@ -173,7 +170,6 @@ template <bool TABLE> void place_chunk_six(const Cells &c, Team &tm, const Bucke
 // its own bytes with ordinary stores. A bucket's keys keep their order.
 template <bool TABLE> void place_chunk_six_nt(const Cells &c, Team &tm, const Buckets &bk, size_t ch, Work &w){
 #ifdef HYPERCOM_X86
-  const Chunk &ck = tm.chunks[ch];
   const size_t NB = bk.nb + 2;
   const uint32_t *cnt = tm.cnt.data() + ch * tm.stride;
   char *pool = tm.pool6.get();
@@ -203,36 +199,27 @@ template <bool TABLE> void place_chunk_six_nt(const Cells &c, Team &tm, const Bu
       std::memcpy((char *) r0[d], buf + (r0[d] - line), line + 64 - r0[d]);
     }
   };
-  for(size_t blk = ck.b0; blk < ck.b1; ++blk){
-    const size_t s = c.block_start[blk + 1] - c.block_start[blk], i0 = ck.i0, m = std::min(ck.i1, s) - i0;
-    for(size_t jj = std::min(ck.j0, s), j1 = std::min(ck.j1, s); jj < j1; ++jj){
-      const Column col = column_values(c, tm, w, blk, jj, i0, m);
-      const uint16_t *bc = tm.bucket.data() + c.block_off[blk] + jj * s + i0;
-      for(size_t i = 0; i < m; ++i){
-        const size_t d = bc[i];
-        if(d == SKIP) continue;
-        const uint64_t low = bk.low_bits<TABLE>(col.kk ? col.kk[i] : sortable_key(col.q[i]), d);
-        if(wide[d]){
-          ext[at[d]++] = low;
-          continue;
-        }
-        char *o = cur[d], *buf = stage + 64 * d;
-        const size_t off = (uintptr_t) o & 63;
-        if(off + 6 <= 64){
-          put48(buf + off, low);
-          if(off + 6 == 64) flush(d, o - off, buf);
-        } else {
-          char b6[8];
-          put48(b6, low);
-          const size_t n1 = 64 - off;
-          std::memcpy(buf + off, b6, n1);
-          flush(d, o - off, buf);
-          std::memcpy(buf, b6 + n1, 6 - n1);
-        }
-        cur[d] = o + 6;
-      }
+  each_placed(c, tm, ch, w, [&](size_t d, uint64_t key){
+    const uint64_t low = bk.low_bits<TABLE>(key, d);
+    if(wide[d]){
+      ext[at[d]++] = low;
+      return;
     }
-  }
+    char *o = cur[d], *buf = stage + 64 * d;
+    const size_t off = (uintptr_t) o & 63;
+    if(off + 6 <= 64){
+      put48(buf + off, low);
+      if(off + 6 == 64) flush(d, o - off, buf);
+    } else {
+      char b6[8];
+      put48(b6, low);
+      const size_t n1 = 64 - off;
+      std::memcpy(buf + off, b6, n1);
+      flush(d, o - off, buf);
+      std::memcpy(buf, b6 + n1, 6 - n1);
+    }
+    cur[d] = o + 6;
+  });
   for(size_t d = 0; d < NB; ++d){
     if(wide[d]) continue;
     char *o = cur[d], *line = (char *) ((uintptr_t) o & ~(uintptr_t) 63);
@@ -300,5 +287,7 @@ void rank_buckets(Team &tm, const Buckets &bk, Work &w, size_t d0, size_t d1){
 }
 
 }  // namespace
+}  // namespace detail
+}  // namespace hc
 
 #endif

@@ -1,10 +1,12 @@
 // grid_sums.h: the scores from the ranks: each chunk's exact integer rank sums (one member per chunk), divided once per score.
-// Included by score_grids.cpp.
+// Included by score.h.
 #ifndef HYPERCOM_GRID_SUMS_H
 #define HYPERCOM_GRID_SUMS_H
 
 #include "grid_sort.h"
 
+namespace hc {
+namespace detail {
 namespace {
 
 // Ranks of m entries in position order from their buckets' slab lists; at[d] = next slab entry of bucket d
@@ -83,7 +85,7 @@ template <Store STORE> void sum_chunk(const Cells &c, Team &tm, const Buckets &b
       uint64_t cs = 0, cn = 0;
       for(size_t i = 0; i < m; ++i){
         const int64_t k = rk[i];
-        const uint64_t keep = ~(uint64_t) (k >> 63), v = (uint64_t) k & keep, one = keep & 1;
+        const uint64_t keep = ((uint64_t) k >> 63) - 1, v = (uint64_t) k & keep, one = keep & 1;  // k < 0 (skipped): 0
         sc[2 * i] += v;
         sc[2 * i + 1] += one;
         cs += v;
@@ -109,5 +111,7 @@ template <Store STORE> void sum_chunk(const Cells &c, Team &tm, const Buckets &b
 }
 
 }  // namespace
+}  // namespace detail
+}  // namespace hc
 
 #endif

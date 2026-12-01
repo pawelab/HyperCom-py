@@ -35,7 +35,7 @@ void screen_release(){
 }
 
 size_t coarse_cells(){
-  return (size_t) 1 << COARSE_BITS;
+  return (size_t) 1 << hc::detail::COARSE_BITS;
 }
 
 // As a screening team member makes it (core/screen.h run_member): the range of the sampled keys (0: not sampled), their histogram over
@@ -47,13 +47,13 @@ BucketTable make_buckets(const uint64_t *keys, size_t n, uint64_t *cell_base, ui
     lo = std::min(lo, keys[k]);
     hi = std::max(hi, keys[k]);
   }
-  ScreenBuckets bk;
-  set_range(bk, lo, hi);
+  hc::detail::ScreenBuckets bk;
+  hc::detail::set_range(bk, lo, hi);
   std::vector<uint64_t> h(bk.ncoarse, 0);
   for(size_t k = 0; k < n; ++k){
     if(keys[k] != 0) ++h[(keys[k] - bk.lo) >> bk.cshift];
   }
-  set_cells(bk, h.data());
+  hc::detail::set_cells(bk, h.data());
   for(size_t c = 0; c < bk.ncoarse; ++c){
     cell_base[c] = bk.cell[c].base;
     cell_shift[c] = bk.cell[c].shift;

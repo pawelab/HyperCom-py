@@ -1,10 +1,12 @@
 // grid_buckets.h: the value buckets of a grid from a sample of its entries. Each member samples its share; the leader (member 0)
-// sets the buckets for the whole team between two barriers. Included by score_grids.cpp.
+// sets the buckets for the whole team between two barriers. Included by score.h.
 #ifndef HYPERCOM_GRID_BUCKETS_H
 #define HYPERCOM_GRID_BUCKETS_H
 
 #include "grid_input.h"
 
+namespace hc {
+namespace detail {
 namespace {
 
 // fn(key) for member me's share of every step-th entry of each block from entry SAMPLE_FIRST, those not skipped
@@ -21,7 +23,7 @@ template <class Fn> void each_sample(const Cells &c, const Team &tm, size_t me, 
         continue;
       }
       double v = block_value(c, blk, ii, jj);
-      if(tm.l >= 0) v = (a[ii] * b[jj]) / v;
+      if(tm.lig >= 0) v = (a[ii] * b[jj]) / v;
       if(skipped(ii, jj, v)) continue;
       fn(sortable_key(v));
     }
@@ -137,5 +139,7 @@ void make_buckets(Team &tm, size_t cap, bool sampled, uint64_t lo, int width, in
 }
 
 }  // namespace
+}  // namespace detail
+}  // namespace hc
 
 #endif

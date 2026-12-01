@@ -97,7 +97,7 @@ def test_errors():
     bad = x["sample"].copy()
     bad[0] = 0
     s = np.zeros((n, G), order="F")
-    with pytest.raises(ValueError, match="grid scoring: sample ids must be positive integers"):
+    with pytest.raises(ValueError, match="grid scoring: sample ids must be whole numbers from 1 to the number of cells"):
         _core.score_blocks(x["blocks"], x["A"], x["B"], bad, x["lig"], x["rec"], 1, 1, s, s.copy(order="F"))
     with pytest.raises(TypeError):
         _core.score_blocks(x["blocks"], np.ascontiguousarray(x["A"]), x["B"], x["sample"], x["lig"], x["rec"], 1, 1, s, s.copy(order="F"))

@@ -1,5 +1,5 @@
 // grid_sort.h: ranking one value bucket. Its key bits are sorted as packed (key bits, index) words by radix passes and an insertion
-// sort, and each entry gets its min rank. One thread ranks a bucket, in its own buffers (Work). Included by score_grids.cpp.
+// sort, and each entry gets its min rank. One thread ranks a bucket, in its own buffers (Work). Included by score.h.
 #ifndef HYPERCOM_GRID_SORT_H
 #define HYPERCOM_GRID_SORT_H
 
@@ -9,6 +9,8 @@
 #include <vector>
 #include "grid_team.h"
 
+namespace hc {
+namespace detail {
 namespace {
 
 // Insertion sort with x[0] made the minimum first (searched in x[0, e0), where it is), so the inner loop needs no bounds test
@@ -188,16 +190,16 @@ struct SlabKeys {
   uint32_t *z;
 
   void copy(uint64_t *x, size_t) const {
-    for(const auto &sg : segs){
-      std::memcpy(x, pool + sg.first, sg.second * sizeof(uint64_t));
-      x += sg.second;
+    for(const auto &seg : segs){
+      std::memcpy(x, pool + seg.first, seg.second * sizeof(uint64_t));
+      x += seg.second;
     }
   }
   uint64_t hist(uint32_t *c, size_t, int cut, int shift, uint64_t top) const {
     uint64_t seen = 0;
-    for(const auto &sg : segs){
-      const uint64_t *src = pool + sg.first;
-      for(size_t j = 0; j < sg.second; ++j){
+    for(const auto &seg : segs){
+      const uint64_t *src = pool + seg.first;
+      for(size_t j = 0; j < seg.second; ++j){
         seen |= src[j];
         ++c[((src[j] >> cut >> shift) & top) + 1];
       }
@@ -206,9 +208,9 @@ struct SlabKeys {
   }
   void scatter(uint64_t *y, uint32_t *c, size_t, int cut, int I, int shift) const {
     size_t i = 0;
-    for(const auto &sg : segs){
-      const uint64_t *src = pool + sg.first;
-      for(size_t j = 0; j < sg.second; ++j, ++i){
+    for(const auto &seg : segs){
+      const uint64_t *src = pool + seg.first;
+      for(size_t j = 0; j < seg.second; ++j, ++i){
         const uint64_t key = src[j] >> cut;
         y[c[key >> shift]++] = (key << I) | i;
       }
@@ -216,9 +218,9 @@ struct SlabKeys {
   }
   void scatter_low(uint64_t *y, uint32_t *c, size_t, int I, int shift, uint64_t low) const {
     size_t i = 0;
-    for(const auto &sg : segs){
-      const uint64_t *src = pool + sg.first;
-      for(size_t j = 0; j < sg.second; ++j, ++i) y[c[src[j] >> shift]++] = ((src[j] & low) << I) | i;
+    for(const auto &seg : segs){
+      const uint64_t *src = pool + seg.first;
+      for(size_t j = 0; j < seg.second; ++j, ++i) y[c[src[j] >> shift]++] = ((src[j] & low) << I) | i;
     }
   }
   void put(size_t i, size_t rank){
@@ -226,9 +228,9 @@ struct SlabKeys {
   }
   void finish(){
     size_t i = 0;
-    for(const auto &sg : segs){
-      std::memcpy((char *) pool + slab_rank_offset(sg.first), z + i, sg.second * sizeof(uint32_t));
-      i += sg.second;
+    for(const auto &seg : segs){
+      std::memcpy((char *) pool + slab_rank_offset(seg.first), z + i, seg.second * sizeof(uint32_t));
+      i += seg.second;
     }
   }
 };
@@ -236,7 +238,10 @@ struct SlabKeys {
 // A bucket's keys hold at most its t key bits, by construction. A bit above them (seen: the keys or-ed together) can only come from a
 // memory error; the key would index past the counts of the sort, so hist masks the index and this stops the run before the scatter
 inline void check_key_width(uint64_t seen, int t){
-  if(t < 64 && (seen >> t) != 0) throw std::runtime_error("a key is wider than its value bucket (a memory error? check the computer's RAM)");
+  if(t < 64 && (seen >> t) != 0){
+    throw std::runtime_error("internal error: a value changed while it was ranked (faulty memory?); please report at "
+                             "https://github.com/pawelab/HyperCom/issues");
+  }
 }
 
 // The min rank - 1 of each of the n sorted words y (key bits << I | index) to keys: first plus the position of the first word with
@@ -367,5 +372,7 @@ template <class K> void rank_bucket(K &keys, size_t m, size_t s0, int t, Work &w
 }
 
 }  // namespace
+}  // namespace detail
+}  // namespace hc
 
 #endif

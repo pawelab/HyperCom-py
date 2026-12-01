@@ -1,5 +1,5 @@
-commit 62e5f2e0f7900533f1f7ae10070ee35cc802f915
-hypercom/keys.h bd70e13430c864c3f22e5e02e7b2262b
+commit 36a8e4f6b383566c4cdd987ea4bd5c8b54918bc9
+hypercom/keys.h 888dba89c8837af90a26b56cd2f55d3a
 hypercom/gpu/common.cuh df6bd3f55183cb765e6d0cc4f032cb2b
 hypercom/gpu/grid.cuh ca7653f7d0e9f825b704ffb6f5785c01
 hypercom/gpu/rank.cuh 41e6ee30bae48168a096096b9d2d910e

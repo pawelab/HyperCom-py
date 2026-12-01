@@ -1,65 +1,98 @@
 # hypercom (Python)
 
-Python port of [HyperCom](https://github.com/pawelab/HyperCom), a hypergraph method for cell-resolved cell-cell communication
-(Moy and Przytycki, 2026, doi:10.64898/2026.09.30.755742), for scanpy / AnnData users. It follows R HyperCom 0.3.2 and gives its
-results: the same scores, p-values and ranking, bit for bit. Status: development version, not released.
+- **What it does:** finds which ligand-receptor pairs drive cell-cell communication in single-cell RNA-seq data, and scores every
+  single cell as a sender and receiver of each pair.
+- **How:** cells and genes form a hypergraph; a random walk on it measures how strongly each cell reaches each gene.
+- **What it is:** the Python version of the R package [HyperCom](https://github.com/pawelab/HyperCom) (Moy and Przytycki, 2026,
+  doi:10.64898/2026.09.30.755742), for AnnData / scanpy users. Same method, same results.
+
+Status: development version (0.2.0.dev0), not yet on PyPI.
 
 ## Install
 
-| how | command |
-|---|---|
-| a wheel (Windows x64, Linux x86-64 / aarch64, macOS; Python 3.10+) from a release of this repository | `pip install hypercom-<version>-<tag>.whl` |
-| from source (needs a C++17 compiler: MSVC, GCC or clang) | `pip install .` in a clone |
-| with the GPU backend | add `cupy-cuda12x`, or `pip install ".[gpu]"` |
+Python 3.10 or newer.
 
-The kernels are R HyperCom's C++, shared with the R package (`csrc/core`, from `pawelab/hypercom-core`). Building from source on
-Windows uses MSVC, whose code for the kernels is ~7% slower; the wheels are built with clang-cl. For the same speed from source, add
-Visual Studio's "C++ Clang tools" and set `CMAKE_GENERATOR_TOOLSET=ClangCL` before `pip install .` (`hypercom._core.COMPILER` shows
-which compiler built yours).
+| how | command | needs |
+|---|---|---|
+| a wheel from the [Releases page](https://github.com/pawelab/HyperCom-py/releases) (Windows, Linux, macOS) | `pip install hypercom-<version>-<tag>.whl` | nothing else |
+| from GitHub | `pip install "hypercom @ git+https://github.com/pawelab/HyperCom-py"` | a C++17 compiler (Visual Studio Build Tools on Windows, `build-essential` on Linux, Xcode command line tools on macOS) |
+| plots in the examples | `pip install scanpy` | |
+| the GPU backend (optional) | `pip install cupy-cuda12x` | an NVIDIA GPU of compute capability 8.0 or newer (RTX 30 series, A100 or newer) |
 
-## Run it
+From a clone, `pip install ".[scanpy]"` or `pip install ".[gpu]"` adds the extras.
+
+## Quick start
+
+On the bundled example: 1,000 mouse heart cells, two conditions (SHAM, TAC). Takes under a minute.
+
+```python
+import hypercom
+
+adata = hypercom.load_example()                      # an AnnData: log-normalized counts, metadata in adata.obs
+lrdb = hypercom.load_lrdb("mouse")                   # CellChat ligand-receptor pairs; "human" for human data
+
+res = hypercom.run_scanpy(adata, lrdb, sample="sample", group="condition", significance=True, seed=1)
+
+print(res.priority[1].head())                        # pairs ranked by priority, with p and p_adj
+scores = res.score("Thbs1", "Sdc4")                  # every cell as sender and receiver of one pair
+hypercom.add_scores(adata, scores, key="thbs1_sdc4") # into adata.obs, e.g. adata.obs["thbs1_sdc4_hypercom"]
+```
+
+The results are also written to the folder `HyperCom` (`outdir=None` writes nothing). With scanpy installed, plot the cell scores:
 
 ```python
 import scanpy as sc
-import hypercom
 
-adata = hypercom.load_example()                      # or your own AnnData
-lrdb = hypercom.load_lrdb("mouse")                   # or "human"
-res = hypercom.run_scanpy(adata, lrdb, sample="sample", group="condition", significance=True, seed=1)
-
-res.priority[1].head()                               # pairs ranked by priority, with p and p_adj
-scores = res.score("Thbs1", "Sdc4")                  # every cell as sender and receiver of one pair
-hypercom.add_scores(adata, scores, key="thbs1_sdc4")
-sc.pl.umap(adata, color="thbs1_sdc4_hypercom")       # needs a UMAP in adata
+sc.pl.umap(adata, color="thbs1_sdc4_hypercom", cmap="coolwarm", vcenter=0)   # senders < 0 < receivers
 ```
 
-- **Counts**: raw or log-normalized; HyperCom only uses whether a gene is above 0 in a cell. `run_scanpy` reads `layer=` if given,
-  else `adata.raw` when X is scaled or subset to highly variable genes, else X. Scaled data (negative values) stops.
-- **sample**: cells are compared only within their sample. Leave it out for one sample. **group** (e.g. condition) feeds the
-  purity term; leave it out for one group.
-- Results are in `res` and `adata.uns["hypercom"]`, and written to `outdir` ("HyperCom"; `outdir=None` writes nothing).
+Your own data: an AnnData with cells as rows (`adata.obs_names` = cell names, `adata.var_names` = gene symbols). A full walk-through
+is in [docs/tutorial.md](docs/tutorial.md).
+
+## Inputs
+
+| input | what it must be |
+|---|---|
+| counts | raw or log-normalized, **not scaled** (no negative values): HyperCom only uses whether a gene is above 0 in a cell. `run_scanpy` reads `layer=` if given, else `adata.raw` when X is scaled or holds only highly variable genes, else X |
+| cell names | unique (when merging samples, prefix barcodes with the sample) and different from gene names |
+| `sample` | column of `adata.obs`; cells are compared only within their sample, so each sample needs 2 or more cells that express a ligand or receptor gene. Leave it out for one sample |
+| `group` | column of `adata.obs`, e.g. condition; feeds the purity term of the priority. Leave it out for one group |
+| `lrdb` | `hypercom.load_lrdb("mouse")` (genes like `Tgfb1`) or `"human"` (`TGFB1`), or your own table with columns interaction, ligand, r1, r2, ... |
+
+Without a table of metadata, `hypercom.run(lrdb, counts)` takes counts as an AnnData or a pandas DataFrame (cells as rows).
 
 ## Options
 
 | argument | default | what it does |
 |---|---|---|
-| `weights` | `1` | weight of the fraction of cells expressing a pair; several give one table each (`res.priority[0.5]`) |
-| `significance`, `seed` | `False`, `None` | p-values from 1000 background pairs |
-| `exact_priority` | `False` | with p-values, score every pair fully (default: screened, same p-values and order, priorities ~1e-9) |
+| `significance`, `seed` | `False`, `None` | p-values from 1000 background pairs of random genes; `seed` makes them reproducible |
+| `weights` | `1` | weight of the fraction of cells expressing a pair; less favors pairs of fewer cells; several give one table each (`res.priority[0.5]`) |
+| `exact_priority` | `False` | with p-values, score every pair fully (the default screens: same p-values and order, priorities within ~1e-9) |
+| `keep` | `None` | more `adata.obs` columns to keep in `res.metadata` |
 | `threads` | one per physical core | results do not depend on it |
-| `memory_gb` | 90% of RAM | above it, big samples are scored in memory mode (5.5-11 B per cell pair, ~1e-11 from exact) |
-| `resume` | `True` | a stopped run continues from `outdir/6.priority/cache` when run again |
-| `prioritize` | `True` | `False` stops after the influence matrix, for `res.score(...)` on chosen pairs |
-| `backend` | `"auto"` | `"auto"`: the GPU when CuPy works and the pairs of cells within samples number 2^20 or more (one sample of 1,024 cells), else the CPU; `"gpu"` / `"cpu"` force one (NVIDIA, compute capability 8.0 or newer, `pip install hypercom[gpu]`). Same results either way |
+| `memory_gb` | 90% of the computer's memory | when exact scoring needs more, a leaner mode is used (priorities within ~1e-11); on a cluster give the job's memory |
+| `resume` | `True` | a stopped run continues from `<outdir>/6.priority/cache` when the same call runs again |
+| `prioritize` | `True` | `False` skips ranking the pairs (most of the time), for `res.score(...)` on chosen pairs |
+| `outdir` | `"HyperCom"` | folder for the results; `None` writes nothing |
+| `backend` | `"auto"` | `"auto"` uses a GPU when CuPy finds one and the data is big enough; `"cpu"` or `"gpu"` to choose. Same results either way |
 
-Time and memory grow with the square of the cells per sample: 1,000 cells take seconds; 20,000 cells in samples of 10k/6.7k/3.3k
-about 1 min on 16 threads, as R, or 4-5 s on a GPU (RTX 5070 Ti; p-values ~23 s) (exact scoring needs ~18 bytes per pair of cells in the same sample; R 16).
+Time and memory grow with the square of the number of cells **per sample**: 1,000 cells take seconds, 20,000 cells in three
+samples about a minute on 16 CPU threads; a GPU is several times faster. Exact scoring needs about 20 bytes per pair of cells in
+the same sample, plus about 1 GB.
 
-## Steps
+## Outputs
 
-`run` chains `filter_counts`, `generate_lrs_table`, `generate_hyperedges`, `generate_adjacency_matrix`, `generate_inf_mat`,
-`generate_metadata` and `prioritize_lr`; each can be called alone. `run(lrdb, counts, metadata)` takes a cell x gene AnnData or
-dataframe and a metadata dataframe (both optional beyond counts).
+| in `res` | file in `outdir` | contents |
+|---|---|---|
+| `res.priority[1]` | `6.priority/priority.1.csv` | pairs ranked by priority: interaction, ligand, receptor subunits r1, r2, ..., priority, and with `significance` p and p_adj |
+| `res.score(ligand, receptors)` | | per cell: sender, receiver, dif, avg, max and hypercom (negative for senders, positive for receivers) |
+| `res.metadata` | `5.metadata.csv` | cell, sample, group (and `keep` columns) of every node; genes have "gene" |
+| `res.inf_mat` | `4.inf_mat.npz` | influence matrix (`hypercom.load_inf_mat`) |
+| `res.adj` | `3.adj.npz` | adjacency of the hypergraph (`hypercom.load_adjacency`) |
+| `res.lrs` | `1.lrs.csv` | interactions whose genes are all expressed |
+| | `0.counts.h5ad`, `2.hyperedges.csv` | counts of the ligand and receptor genes; hyperedges |
+
+`run_scanpy` also stores the tables in `adata.uns["hypercom"]` (`adata.write_h5ad()` keeps them).
 
 ## Coming from R
 
@@ -67,6 +100,7 @@ dataframe and a metadata dataframe (both optional beyond counts).
 |---|---|
 | `HyperCom()`, `HyperCom_seurat()`, `HyperCom_sce()` | `hypercom.run()`, `hypercom.run_scanpy()` |
 | `res$priority[["1"]]`, `res$infMat` | `res.priority[1]`, `res.inf_mat` |
+| `score_hypercom(res$infMat, res$metadata, ...)` | `res.score(...)` or `hypercom.score_hypercom(res.inf_mat, res.metadata, ...)` |
 | `generate_infMat()`, `infmat.method` | `generate_inf_mat()`, `inf_mat_method` |
 | `exact.priority`, `memory.gb` | `exact_priority`, `memory_gb` |
 | columns `p.adj`, `pct.min` | `p_adj`, `pct_min` |
@@ -74,6 +108,22 @@ dataframe and a metadata dataframe (both optional beyond counts).
 | gene x cell counts | cell x gene (AnnData) |
 | files `.rds` | `.h5ad`, `.npz`, `.csv` |
 
-Differences: the background pairs of the p-values come from numpy's random numbers, so with the same `seed` the p-values differ
-from R's by sampling only (pass R's pairs as `prioritize_lr(..., background=)` to get R's exactly). A stopped R run cannot be resumed
-in Python or the reverse.
+The steps can be run one by one, as in R: `filter_counts`, `generate_lrs_table`, `generate_hyperedges`, `generate_adjacency_matrix`,
+`generate_inf_mat`, `generate_metadata`, `prioritize_lr` (they write no file unless given `outfile` / `outdir`). A run stopped in R
+cannot be resumed in Python or the reverse.
+
+## How exact is it?
+
+- **Same as R, given the same influence matrix.** The scoring and screening kernels are the R package's C++ code, compiled into this
+  package. Started from R's influence matrix, the scores, priorities, p-values and order are R's to the last bit (the test suite
+  checks this against R's outputs).
+- **Python's own influence matrix can differ from R's in the last bits** (about 1e-16): it inverts a matrix with a different
+  LAPACK library. On most data this changes nothing; on tiny or heavily tied samples it can move a cell's rank, and so a score or a
+  p-value slightly.
+- **P-values use numpy's random numbers**, so with the same `seed` they differ from R's by sampling. To get R's p-values, pass R's
+  background pairs: `hypercom.prioritize_lr(..., background=r_background)`.
+- Results do not depend on `threads` or `backend`.
+
+## Help
+
+Report problems at https://github.com/pawelab/HyperCom-py/issues.

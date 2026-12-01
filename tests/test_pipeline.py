@@ -10,9 +10,9 @@ import pytest
 import scipy.sparse
 
 import hypercom
-from hypercom import kernel
 from hypercom import preprocess
 from hypercom import score
+from hypercom import screen
 from conftest import CASES, FIXTURE032, assert_same_priority, counts_anndata, read_table
 
 
@@ -156,9 +156,9 @@ def test_outputs_and_files(fixture_inputs, tmp_path):
         run(fixture_inputs, metadata, sample="sample", weights=2, outdir=str(out))
 
 
-def test_prioritize_false_and_no_outdir(fixture_inputs, tmp_path):
+def test_prioritize_false_and_no_outdir(fixture_inputs, tmp_path, monkeypatch):
     counts, metadata, lrdb = fixture_inputs
-    os.chdir(tmp_path)
+    monkeypatch.chdir(tmp_path)
     res = run(fixture_inputs, metadata, sample="sample", prioritize=False)
     assert res.priority is None and os.listdir(tmp_path) == []
     out = tmp_path / "x"
@@ -192,7 +192,7 @@ def test_missing_sample_stops_before_files(fixture_inputs, tmp_path):
     assert not os.path.exists(tmp_path / "m")
 
 
-def test_run_scanpy(fixture_inputs):
+def test_run_scanpy(fixture_inputs, tmp_path):
     counts, metadata, lrdb = fixture_inputs
     want = run(fixture_inputs, metadata, sample="sample", group="condition").priority[1]
     adata = anndata.AnnData(X=counts.X.copy(), obs=metadata.copy(), var=counts.var.copy())
@@ -201,7 +201,10 @@ def test_run_scanpy(fixture_inputs):
     adata.X = scipy.sparse.csr_matrix(adata.X.toarray() - 0.5)
     res = hypercom.run_scanpy(adata, lrdb, sample="sample", group="condition", outdir=None, threads=2, verbose=False, backend="cpu")
     pd.testing.assert_frame_equal(res.priority[1], want)
-    assert adata.uns["hypercom"]["priority"]["1"].equals(want)
+    pd.testing.assert_frame_equal(adata.uns["hypercom"]["priority"]["1"].astype(want.dtypes.to_dict()), want)
+    adata.write_h5ad(tmp_path / "a.h5ad")
+    back = anndata.read_h5ad(tmp_path / "a.h5ad").uns["hypercom"]["priority"]["1"]
+    pd.testing.assert_frame_equal(back.astype(want.dtypes.to_dict()), want)
     res = hypercom.run_scanpy(adata, lrdb, sample="sample", group="condition", layer="counts", outdir=None, threads=2, verbose=False,
                               backend="cpu", key_added=None)
     pd.testing.assert_frame_equal(res.priority[1], want)
@@ -210,26 +213,31 @@ def test_run_scanpy(fixture_inputs):
     assert adata.obs["thbs1_sdc4_hypercom"].notna().sum() == len(scores)
 
 
+def stop_after_one(fn):
+    """fn for its first call, then a KeyboardInterrupt (as Ctrl-C) at each call"""
+    calls = {"n": 0}
+
+    def stop(*args, **kw):
+        calls["n"] += 1
+        if calls["n"] > 1:
+            raise KeyboardInterrupt
+        return fn(*args, **kw)
+
+    return stop
+
+
 def test_resume(fixture_steps, tmp_path, monkeypatch):
     from hypercom import terms
     monkeypatch.setattr(terms, "batch_size", lambda *args: 2)
     s = fixture_steps
     kwargs = {"weights": [1, 0.5], "significance": True, "seed": 3, "threads": 2, "verbose": False, "backend": "cpu"}
-    want = hypercom.prioritize_lr(s["lrs"], s["adj"], s["inf_mat"], s["metadata"], outdir=None, **kwargs)
     out = tmp_path / "p"
     for target, exact in [("score_grids", True), ("screen_grids", False)]:
         kwargs["exact_priority"] = exact
         want = hypercom.prioritize_lr(s["lrs"], s["adj"], s["inf_mat"], s["metadata"], outdir=None, **kwargs)
-        module = score if target == "score_grids" else __import__("hypercom.screen", fromlist=["screen_grids"])
+        module = score if target == "score_grids" else screen
         real = getattr(module, target)
-        calls = {"n": 0}
-
-        def stop(*args, **kw):
-            calls["n"] += 1
-            if calls["n"] > 1:
-                raise KeyboardInterrupt
-            return real(*args, **kw)
-        monkeypatch.setattr(module, target, stop)
+        monkeypatch.setattr(module, target, stop_after_one(real))
         with pytest.raises(KeyboardInterrupt):
             hypercom.prioritize_lr(s["lrs"], s["adj"], s["inf_mat"], s["metadata"], outdir=str(out), **kwargs)
         assert os.path.exists(out / "cache" / "fingerprint.npz")
@@ -241,18 +249,10 @@ def test_resume(fixture_steps, tmp_path, monkeypatch):
 
 
 def test_cache_mismatch_moved_aside(fixture_inputs, fixture_steps, tmp_path, monkeypatch):
-    from hypercom import screen
     s = fixture_steps
     out = tmp_path / "p"
     real = screen.screen_grids
-    calls = {"n": 0}
-
-    def stop(*args, **kw):
-        calls["n"] += 1
-        if calls["n"] > 1:
-            raise KeyboardInterrupt
-        return real(*args, **kw)
-    monkeypatch.setattr(screen, "screen_grids", stop)
+    monkeypatch.setattr(screen, "screen_grids", stop_after_one(real))
     kwargs = {"significance": True, "seed": 1, "threads": 2, "verbose": False, "backend": "cpu", "outdir": str(out)}
     with pytest.raises(KeyboardInterrupt):
         hypercom.prioritize_lr(s["lrs"], s["adj"], s["inf_mat"], s["metadata"], **kwargs)

@@ -1,7 +1,7 @@
 """The shared C++ core (hypercom._core) on R HyperCom 0.3.2's kernel fixtures, bit for bit, and its vendored headers against CORE_REF
 
-The fixtures are hypercom-core's (tests/make_fixtures.R): synth is in that repo's git, bundled and big are made locally; a case
-that is missing is skipped. HYPERCOM_CORE points at the hypercom-core clone (default: ../hypercom-core beside this repo).
+The fixtures are hypercom-core's (tests/make_fixtures.R): synth is copied into tests/data/core; bundled and big are made locally in a
+hypercom-core clone. HYPERCOM_CORE points at such a clone to read its fixtures instead; a case that is missing is skipped.
 """
 import hashlib
 import os
@@ -11,11 +11,12 @@ import numpy as np
 import pytest
 
 from hypercom import _core
+from hypercom import screen_cpu
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-CORE = pathlib.Path(os.environ.get("HYPERCOM_CORE", ROOT.parent / "hypercom-core"))
-FIXTURES = CORE / "tests" / "fixtures"
-NAMES = ["sender_lo", "sender_hi", "receiver_lo", "receiver_hi"]
+CORE = os.environ.get("HYPERCOM_CORE")
+FIXTURES = pathlib.Path(CORE) / "tests" / "fixtures" if CORE else ROOT / "tests" / "data" / "core"
+NAMES = screen_cpu.NAMES
 
 
 def read_meta(case):
@@ -79,13 +80,13 @@ def test_screen(name, threads):
     for kept in [False, True, True]:
         out = [np.empty((n, len(lig)), order="F") for _ in range(4)]
         _core.screen_blocks(x["blocks"], x["A"], x["B"], x["sample"], lig, rec, threads, 0.0, kept, *out)
-        for k, o in zip(NAMES, out):
+        for k, o in zip(NAMES, out, strict=True):
             assert same(o, x["want"]("screen." + k)), k
         if "bytes" in x:
             out = [np.empty((n, len(lig)), order="F") for _ in range(4)]
             _core.screen_lambda(x["bytes"], x["base"], x["toff"], x["D"], x["A"], x["B"], x["sample"], lig, rec, threads, 0.0, kept, x["p"],
                                 *out)
-            for k, o in zip(NAMES, out):
+            for k, o in zip(NAMES, out, strict=True):
                 assert same(o, x["want"]("screen_lambda." + k)), k
     _core.screen_release()
 

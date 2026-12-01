@@ -114,12 +114,13 @@ class DenseInfluence:
 
 def check_restart(r):
     if isinstance(r, bool) or not (isinstance(r, (int, float, np.integer, np.floating)) and 0 < r <= 1):
-        raise ValueError("r must be one number in (0, 1]")
+        raise ValueError(f"r must be one number above 0 and at most 1 (the restart probability, e.g. r=0.5); got {r!r}")
 
 
 def check_rcond(rcond):
     if rcond < np.finfo(np.float64).eps:
-        raise ValueError(f"system is computationally singular: reciprocal condition number = {rcond:g}")
+        raise ValueError(f"the influence matrix cannot be computed: its system is numerically singular (reciprocal condition number "
+                         f"{rcond:.3g}); use a larger restart probability r, e.g. the default r=0.5")
 
     return None
 
@@ -144,7 +145,8 @@ def solve_chol(A, rs, r):
     try:
         c, lower = scipy.linalg.cho_factor(S, check_finite=False)
     except np.linalg.LinAlgError:
-        raise ValueError("the system is not positive definite (use method=\"lu\")")
+        raise ValueError("the influence matrix cannot be computed by method \"chol\": its system is not positive definite; use "
+                         "method=\"lu\" (inf_mat_method=\"lu\" in run())") from None
     rcond, info = scipy.linalg.lapack.dpocon(c, anorm, uplo="L" if lower else "U")
     check_rcond(rcond)
     Sinv = scipy.linalg.cho_solve((c, lower), np.eye(len(rs)), check_finite=False)
@@ -178,12 +180,13 @@ def influence_factors(adj, rs, r, threads=1):
     anorm = np.abs(S).sum(axis=0).max()
     chol, info = scipy.linalg.lapack.dpotrf(L, lower=1, clean=1)
     if info != 0:
-        raise ValueError(f"the hyperedge matrix is not positive definite (LAPACK dpotrf info {info}; use method=\"lu\")")
+        raise ValueError("the influence matrix cannot be factored by method \"woodbury\": its hyperedge matrix is not positive definite; "
+                         "use method=\"lu\" (inf_mat_method=\"lu\" in run())")
     rcond, info = scipy.linalg.lapack.dpocon(chol, anorm, uplo="L")
     check_rcond(rcond)
     Cinv, info = scipy.linalg.lapack.dpotri(chol, lower=1)
     if info != 0:
-        raise ValueError(f"LAPACK dpotri failed with info {info}")
+        raise utils.internal_error(f"LAPACK dpotri info {info}")
     Cinv = np.tril(Cinv) + np.tril(Cinv, -1).T  # symmetric: its transpose is the Fortran-ordered copy
     Zt = np.zeros((N, E))
     _core.woodbury_z(hp, hi, hx, N, delta, Cinv.T, rs, threads, Zt.T)
@@ -191,7 +194,7 @@ def influence_factors(adj, rs, r, threads=1):
     return Influence(adj.H, rs, delta, Zt, r, adj.nodes, threads)
 
 
-def generate_inf_mat(adj, *, r=0.5, method=None, threads=None, outfile="4.inf_mat.npz"):
+def generate_inf_mat(adj, *, r=0.5, method=None, threads=None, outfile=None):
     """Calculate influence matrix of hypergraph
 
     `generate_inf_mat` returns the influence matrix of the hypergraph
@@ -215,21 +218,38 @@ def generate_inf_mat(adj, *, r=0.5, method=None, threads=None, outfile="4.inf_ma
     Returns:
         An Influence (method "woodbury", unless there are at least as many hyperedges as nodes) or a DenseInfluence
     """
-    if method is None:
-        method = "woodbury"
-    if method not in ("woodbury", "lu", "chol"):
-        raise ValueError("method must be \"woodbury\", \"lu\" or \"chol\"")
+    method = check_method(method)
     if not isinstance(adj, hypergraph.Adjacency):
         raise TypeError("adj must be an Adjacency from generate_adjacency_matrix")
+    check_restart(r)
+    inf_mat = influence_of(adj, r, method, threads)
+
+    if outfile is not None:
+        inf_mat.save(outfile)
+    return inf_mat
+
+
+def check_method(method, arg="method"):
+    """Return the influence method, "woodbury" for None, or stop naming the argument (arg)"""
+    if method is None:
+        return "woodbury"
+    if method not in ("woodbury", "lu", "chol"):
+        raise ValueError(f"{arg} must be \"woodbury\", \"lu\" or \"chol\"; got {method!r}")
+
+    return method
+
+
+def influence_of(adj, r, method, threads):
+    """generate_inf_mat on checked arguments (check_method, check_restart)"""
     if len(adj.nodes) == 0:
         raise ValueError("the adjacency matrix has no nodes: no ligand or receptor gene is expressed in any cell")
-    check_restart(r)
     H = adj.H
     rs = H @ np.asarray(H.sum(axis=0)).ravel() - np.asarray(H.multiply(H).sum(axis=1)).ravel()
     if not np.all(np.isfinite(rs)):
-        raise ValueError("the adjacency needs finite weights")
+        raise ValueError("adj needs finite weights: make it with generate_adjacency_matrix")
     if not np.all(rs > 0):
-        raise ValueError("every node of adj needs neighbours (positive row sums)")
+        raise ValueError("every node of adj needs a neighbour (positive row sums): make adj with generate_adjacency_matrix, which leaves "
+                         "out nodes without one")
 
     if method == "woodbury" and H.shape[1] < H.shape[0]:
         inf_mat = influence_factors(adj, rs, r, utils.get_threads(threads))
@@ -238,8 +258,6 @@ def generate_inf_mat(adj, *, r=0.5, method=None, threads=None, outfile="4.inf_ma
     else:
         inf_mat = DenseInfluence(solve_chol(adj.to_dense(), rs, r), adj.nodes)
 
-    if outfile is not None:
-        inf_mat.save(outfile)
     return inf_mat
 
 

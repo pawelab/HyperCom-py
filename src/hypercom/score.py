@@ -33,7 +33,6 @@ class GridLayout:
         self.gpu_blocks = None
         self.lam = None
         self.passes = None
-        self.work = None
         self.order = None
         self.gpu = None
         self.inf_mat = None
@@ -78,7 +77,7 @@ def grid_cells(inf_mat, metadata):
         A GridLayout
     """
     if metadata["sample"].isna().any():
-        raise ValueError("metadata has missing samples: make it with generate_metadata")
+        raise ValueError("metadata has missing samples: make metadata with generate_metadata")
     is_cell = (metadata["sample"].astype(object) != "gene").to_numpy()
     if not is_cell.any():
         raise ValueError("metadata has no cells: make it with generate_metadata from metadata whose row names are the cell names")
@@ -86,7 +85,8 @@ def grid_cells(inf_mat, metadata):
     index = pd.Index(inf_mat.nodes)
     node_idx = index.get_indexer(cells)
     if (node_idx < 0).any() or len(np.unique(node_idx)) != len(node_idx):
-        raise ValueError("metadata cells must be distinct nodes of inf_mat: make it with generate_metadata")
+        raise ValueError("the cells of metadata must be distinct nodes of inf_mat: make metadata with generate_metadata from the same "
+                         "inf_mat")
     codes, n_samples = sample_codes(metadata["sample"][is_cell].reset_index(drop=True))
     by_node = np.argsort(node_idx, kind="stable")
     order = by_node[np.argsort(codes[by_node], kind="stable")]
@@ -169,7 +169,7 @@ def grid_inputs(inf_mat, layout, ligands, receptors):
     ligands = [None if x is None or (not isinstance(x, str) and pd.isna(x)) else str(x) for x in ligands]
     receptors = [None if x is None or (not isinstance(x, str) and pd.isna(x)) else str(x) for x in receptors]
     check_genes([g for g in ligands + receptors if g is not None], inf_mat.nodes)
-    if any((l is None) != (r is None) for l, r in zip(ligands, receptors)):
+    if any((l is None) != (r is None) for l, r in zip(ligands, receptors, strict=True)):
         raise ValueError("each pair needs both a ligand and a receptor, or neither for the network score")
     lig_genes = list(dict.fromkeys(l for l in ligands if l is not None))
     rec_genes = list(dict.fromkeys(r for r in receptors if r is not None))
@@ -373,7 +373,8 @@ def choose_backend(backend):
     except ImportError:
         available = False
     if backend == "gpu" and not available:
-        raise RuntimeError("backend=\"gpu\" needs CuPy and a CUDA GPU of compute capability 8.0 or newer (pip install hypercom[gpu])")
+        raise RuntimeError("backend=\"gpu\" needs CuPy and a CUDA GPU of compute capability 8.0 or newer (pip install \"hypercom[gpu]\"); "
+                           "without them use backend=\"auto\" or \"cpu\"")
 
     if backend == "gpu":
         return "gpu"

@@ -5,15 +5,27 @@ import pandas as pd
 from hypercom import utils
 
 
+def keep_columns(keep):
+    """The keep argument as a list of column names (one name may be given as a string), or None"""
+    return [keep] if isinstance(keep, str) else (None if keep is None else list(keep))
+
+
 def check_columns(metadata, sample=None, group=None, keep=None):
+    """Stop unless metadata is a dataframe with distinct row names (cells) and the columns sample, group and keep"""
     if not isinstance(metadata, pd.DataFrame):
-        raise TypeError("metadata must be a dataframe with row names being cells")
+        raise TypeError(f"metadata must be a pandas DataFrame with row names being cells (e.g. adata.obs), not a {type(metadata).__name__}")
     for arg in [sample, group]:
         if arg is not None and not isinstance(arg, str):
             raise ValueError("sample and group must each be one column name of metadata, e.g. sample=\"sample\"")
-    absent = [c for c in [sample, group] + list(keep or []) if c is not None and c not in metadata.columns]
+    absent = [c for c in [sample, group, *(keep_columns(keep) or [])] if c is not None and c not in metadata.columns]
     if len(absent) > 0:
-        raise ValueError("not columns of metadata: " + ", ".join(absent) + " (its columns: " + ", ".join(map(str, metadata.columns[:20])) + ")")
+        raise ValueError("not columns of metadata: " + ", ".join(map(str, absent)) + " (its columns: "
+                         + ", ".join(map(str, metadata.columns[:20])) + ")")
+    names = metadata.index.astype(str)
+    if names.duplicated().any():
+        dup = pd.unique(names[names.duplicated()])
+        raise ValueError("the row names of metadata (cell names) must be distinct; used more than once: " + ", ".join(dup[:10])
+                         + (f" and {len(dup) - 10} more" if len(dup) > 10 else ""))
 
     return None
 
@@ -33,7 +45,7 @@ def unique_names(names, taken):
     return out
 
 
-def generate_metadata(inf_mat, metadata, *, sample=None, group=None, keep=None, outfile="5.metadata.csv"):
+def generate_metadata(inf_mat, metadata, *, sample=None, group=None, keep=None, outfile=None):
     """Generate cleaned metadata table
 
     `generate_metadata` returns a minimal metadata dataframe
@@ -66,14 +78,12 @@ def generate_metadata(inf_mat, metadata, *, sample=None, group=None, keep=None, 
     if not in_graph.any():
         raise ValueError("no node of inf_mat is a row name of metadata: the row names of metadata must be the cell names of the counts")
     check_labels(sample_vals[in_graph], group_vals[in_graph])
-    sizes = pd.Series(sample_vals[in_graph]).value_counts(sort=False)
-    if (sizes < 2).any():
-        raise ValueError("every sample needs at least 2 cells in the graph (cells that express a ligand or receptor gene), as cells "
-                         "are compared only within their sample; remove the cells of: " + ", ".join(map(str, sizes.index[sizes < 2])))
+    check_sample_sizes(sample_vals[in_graph])
 
     clean_df = pd.DataFrame({"cell": cells, "sample": label_category(sample_vals), "group": label_category(group_vals)})
+    keep = keep_columns(keep)
     if keep is not None:
-        additional = metadata[list(keep)].reset_index(drop=True)
+        additional = metadata[keep].reset_index(drop=True)
         additional.columns = unique_names(list(additional.columns), clean_df.columns)
         clean_df = pd.concat([clean_df, additional], axis=1)
 
@@ -126,7 +136,7 @@ def label_values(metadata, column, single):
     if column is None:
         return np.array([single] * len(metadata), dtype=object)
 
-    return np.array([None if pd.isna(x) else str(x) for x in metadata[column]], dtype=object)
+    return np.array([None if pd.isna(x) else utils.r_label(x) for x in metadata[column]], dtype=object)
 
 
 def label_category(values):
@@ -144,6 +154,17 @@ def check_labels(sample_vals, group_vals):
                          f"{missing_group} a group")
     if any(v == "gene" for v in sample_vals) or any(v == "gene" for v in group_vals):
         raise ValueError("\"gene\" labels gene nodes and cannot name a sample or group")
+
+    return None
+
+
+def check_sample_sizes(sample_vals):
+    """Stop when a sample has fewer than 2 cells (naming those samples in sorted order, as R's table() lists them)"""
+    sizes = pd.Series(sample_vals, dtype=object).value_counts()
+    small = sorted(str(s) for s in sizes.index[sizes < 2])
+    if small:
+        raise ValueError("every sample needs at least 2 cells in the graph (cells that express a ligand or receptor gene), as cells "
+                         "are compared only within their sample; remove the cells of: " + ", ".join(small))
 
     return None
 

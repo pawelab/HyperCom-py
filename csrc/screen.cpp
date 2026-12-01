@@ -1,6 +1,7 @@
 // screen.cpp: the shared core's screening kernel (core/screen.h) for the Python module, the bucket ids kept across calls, and R's
 // screening bucket table for the GPU backend
 #include <algorithm>
+#include <mutex>
 #include <vector>
 #include "core/screen.h"
 #include "kernels.h"
@@ -8,22 +9,28 @@
 namespace {
 
 hc::ScreenIds kept_ids;                 // bucket ids kept across calls (keep), freed by screen_release
+std::mutex kept_mutex;                  // held for a whole keep run and by screen_release (they run without the GIL)
 
 }  // namespace
 
 void screen_blocks(const hc::GridArgs &x, const double *blocks, size_t nblocks, int threads, double id_budget, bool keep, double *out[4],
                    hc::InterruptFn check){
   const hc::GridScreen gs(x, blocks, nblocks);
+  std::unique_lock<std::mutex> lock(kept_mutex, std::defer_lock);
+  if(keep) lock.lock();
   gs.run(threads, id_budget, keep ? &kept_ids : nullptr, out[0], out[1], out[2], out[3], check);
 }
 
 void screen_lambda(const hc::GridArgs &x, const char *bytes, size_t nbytes, const double *base, size_t nbase, const double *toff, size_t ntoff,
                    const double *D, size_t nD, int p, int threads, double id_budget, bool keep, double *out[4], hc::InterruptFn check){
   const hc::GridScreen gs(x, bytes, nbytes, base, nbase, toff, ntoff, D, nD, p);
+  std::unique_lock<std::mutex> lock(kept_mutex, std::defer_lock);
+  if(keep) lock.lock();
   gs.run(threads, id_budget, keep ? &kept_ids : nullptr, out[0], out[1], out[2], out[3], check);
 }
 
 void screen_release(){
+  const std::lock_guard<std::mutex> lock(kept_mutex);
   kept_ids.release();
 }
 

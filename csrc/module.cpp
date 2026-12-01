@@ -291,7 +291,8 @@ NB_MODULE(_core, m){
         "A"_a.noconvert(), "B"_a.noconvert(), "sample"_a.noconvert(), "lig"_a.noconvert(), "rec"_a.noconvert(), "threads"_a,
         "id_budget"_a, "keep"_a, "p"_a, "sender_lo"_a.noconvert(), "sender_hi"_a.noconvert(), "receiver_lo"_a.noconvert(),
         "receiver_hi"_a.noconvert(), "Memory-mode bounds from lambda's tiles");
-  m.def("screen_release", &screen_release, "Free the bucket ids screening kept");
+  m.def("screen_release", &screen_release, nb::call_guard<nb::gil_scoped_release>(),
+        "Free the bucket ids screening kept (waits for a run that keeps them)");
   m.def("make_buckets", &make_buckets_py, "keys"_a.noconvert(), "cell_base"_a.noconvert(), "cell_shift"_a.noconvert(),
         "R's screening bucket table from sampled keys (0 = not sampled): (lo, cshift, mask, ncoarse, nb)");
   m.def("make_buckets_batch", &make_buckets_batch_py, "keys"_a.noconvert(), "n"_a, "cell_base"_a.noconvert(), "cell_shift"_a.noconvert(),

@@ -1,5 +1,4 @@
 """Pipeline steps 2-3: hyperedges, and the adjacency matrix of the hypergraph kept as its incidence"""
-import warnings
 
 import numpy as np
 import pandas as pd
@@ -10,7 +9,7 @@ from hypercom import preprocess
 from hypercom import utils
 
 
-def generate_hyperedges(counts, lrs, *, outfile="2.hyperedges.csv"):
+def generate_hyperedges(counts, lrs, *, outfile=None):
     """Generate a table of hyperedges
 
     `generate_hyperedges` returns a dataframe of hyperedges
@@ -29,12 +28,25 @@ def generate_hyperedges(counts, lrs, *, outfile="2.hyperedges.csv"):
         A dataframe with one row per node of each hyperedge: columns edge (an interaction or a gene), node (a gene or cell in it)
         and weight (1)
     """
-    lrs = preprocess.clean_lrdb(lrs, "lrs", empty_ok=True)
+    edges = hyperedge_table(counts, preprocess.clean_lrdb(lrs, "lrs", empty_ok=True))
+
+    if outfile is not None:
+        utils.check_outfile(outfile)
+        edges.to_csv(outfile, index=False)
+    return edges
+
+
+def hyperedge_table(counts, lrs):
+    """generate_hyperedges on a clean lrs (preprocess.clean_lrdb)"""
     cells = np.asarray(counts.obs_names.astype(str))
-    dup_cells = pd.unique(cells[pd.Index(cells).duplicated()])
-    if len(dup_cells) > 0:
-        raise ValueError("cell names used by several cells of counts (prefix them with their sample): " + ", ".join(dup_cells[:10]))
+    check_cell_names(cells)
     count_genes = np.asarray(counts.var_names.astype(str))
+    lr_genes = set(preprocess.lrdb_genes(lrs)) | set(count_genes)
+    named_like_genes = [c for c in cells if c in lr_genes]
+    if named_like_genes:
+        raise ValueError("cell names of counts must differ from the gene names (cells and genes are both nodes of the hypergraph, so they "
+                         "would merge); cells named like a gene: " + ", ".join(named_like_genes[:10]) + ". Rename these cells, e.g. with "
+                         "their sample as prefix")
 
     lr = lrs.iloc[:, 1:].to_numpy(dtype=object)
     lr_edge = np.repeat(lrs.iloc[:, 0].astype(str).to_numpy(), lr.shape[1])
@@ -59,8 +71,8 @@ def generate_hyperedges(counts, lrs, *, outfile="2.hyperedges.csv"):
     genes_left = set(genes[left[:len(genes)]])
     cells_left = left[len(genes):]
     if left.any():
-        warnings.warn(f"{int(cells_left.sum())} cells and {len(genes_left)} genes are not connected to the rest of the hypergraph and are "
-                      "left out")
+        utils.warn(f"{int(cells_left.sum())} cells and {len(genes_left)} genes are not connected to the rest of the hypergraph and are "
+                   "left out")
         lr_edges = lr_edges.loc[~lr_edges["node"].isin(genes_left)]
         expressed = expressed & ~cells_left[cell_idx]
 
@@ -71,10 +83,17 @@ def generate_hyperedges(counts, lrs, *, outfile="2.hyperedges.csv"):
     edges = pd.concat([lr_edges[["edge", "node"]], gene_edges, exp_edges], ignore_index=True)
     edges["weight"] = 1
 
-    if outfile is not None:
-        utils.check_outfile(outfile)
-        edges.to_csv(outfile, index=False)
     return edges
+
+
+def check_cell_names(cells):
+    """Stop when cell names are used by several cells"""
+    dup_cells = pd.unique(cells[pd.Index(cells).duplicated()])
+    if len(dup_cells) > 0:
+        raise ValueError("cell names used by several cells of counts (prefix them with their sample when merging samples): "
+                         + ", ".join(dup_cells[:10]) + (f" and {len(dup_cells) - 10} more" if len(dup_cells) > 10 else ""))
+
+    return None
 
 
 def outside_nodes(edge, node, n_edge, n_node):
@@ -192,7 +211,7 @@ class Adjacency:
         return None
 
 
-def generate_adjacency_matrix(hyperedges, *, outfile="3.adj.npz"):
+def generate_adjacency_matrix(hyperedges, *, outfile=None):
     """Generate adjacency matrix of hypergraph
 
     `generate_adjacency_matrix` returns the adjacency matrix of the hypergraph

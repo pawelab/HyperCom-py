@@ -1,0 +1,6 @@
+n 277
+A_cols 4
+B_rows 3
+G 7
+blocks 31969
+G_screen 6

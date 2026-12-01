@@ -10,10 +10,11 @@ R and Python caches do not mix.
 import os
 import shutil
 import time
-import warnings
 
 import numpy as np
 import pandas as pd
+
+from hypercom import utils
 
 FORMAT = 1
 FILES = ["fingerprint.npz", "background.npz", "terms.npz", "bounds.npz"]
@@ -54,7 +55,7 @@ class Cache:
     def write_rows(self, what, out, keys, done, other):
         """Save the terms or bounds of the pairs done so far (one row per distinct key), after the cached rows of other calls"""
         keep = done & ~pd.Index(keys).duplicated()
-        idx = [k for k, x in zip(keys, keep) if x]
+        idx = [k for k, x in zip(keys, keep, strict=True) if x]
         rows = {p: pd.DataFrame(m[keep], index=idx) for p, m in out.items()}
         if other is not None:
             rows = {p: pd.concat([other[p], rows[p]]) for p in rows}
@@ -168,8 +169,8 @@ def open_cache(dir, adj, inf_mat, metadata, kernel_type="exact"):
                 for name in FILES:
                     remove(os.path.join(dir, name))
                 aside = None
-            warnings.warn(f"the cache in {dir} {cache_mismatch(old, fingerprint)} and is not used"
-                          + (f"; it is moved to {aside} (rename it back to continue the run it belongs to)" if aside else ""))
+            utils.warn(f"the cache in {dir} {cache_mismatch(old, fingerprint)} and is not used"
+                       + (f"; it is moved to {aside} (rename it back to continue the run it belongs to)" if aside else ""))
 
     return Cache(dir, fingerprint, terms, bounds, background)
 
@@ -211,5 +212,5 @@ def write_file(dir, name, **arrays):
         return True
     except OSError:
         remove(tmp)
-        warnings.warn(f"could not write the cache file {f}; scoring goes on without the cache")
+        utils.warn(f"could not write the cache file {f}; scoring goes on without the cache")
         return False

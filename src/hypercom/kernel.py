@@ -1,18 +1,21 @@
 """The grid kernels' memory: the run's budget, the estimate of exact scoring and memory mode, and the choice between them
 
 As the R package's R/kernel.R: exact scoring needs about EXACT_BYTES (18) bytes per within-sample cell pair (the block of F 8, the
-bucket id 2, the key slot 6, as R's 16, plus the port's buffers: measured 4.13 GiB peak on 1.56e8 pairs), memory mode (log-domain
-keys in tiles, 1-3 passes) 5-11 bytes; each estimate is raised by 10% and 1 GiB for the rest of the run.
+bucket id 2, the key slot 6, plus buffers), memory mode (log-domain keys in tiles, 3 passes) about 5.25 bytes; each estimate is raised
+by 10% and 1 GiB for the rest of the run. The constants shared with R come from the core (CORE, _core.kernel_constants()).
 """
 import os
 
 import numpy as np
 import psutil
 
+from hypercom import _core
+
 MEMORY_PASSES = 3
-PASS_SLACK_DIV = 8
-PASS_SLACK_MAX = 1 << 26
-KEY_BITS = 44
+CORE = _core.kernel_constants()
+PASS_SLACK_DIV = CORE["pass_slack_div"]
+PASS_SLACK_MAX = CORE["pass_slack_max"]
+KEY_BITS = CORE["key_bits"]
 EXACT_BYTES = 18
 
 
@@ -30,7 +33,7 @@ class Kernel:
 def check_memory(memory_gb):
     if memory_gb is not None and not (isinstance(memory_gb, (int, float, np.integer, np.floating)) and not isinstance(memory_gb, bool)
                                       and not np.isnan(memory_gb) and memory_gb > 0):
-        raise ValueError("memory_gb must be None or one positive number of gigabytes")
+        raise ValueError(f"memory_gb must be None or one positive number of gigabytes (e.g. memory_gb=32); got {memory_gb!r}")
 
     return None
 
@@ -107,7 +110,8 @@ def cell_pairs(sizes):
 
 def check_cell_pairs(sizes):
     if cell_pairs(sizes) >= 2.0 ** 52:
-        raise ValueError("too many cells per sample: the sum of squared sample sizes must stay below 2^52")
+        raise ValueError("too many cells per sample: the sum over samples of the squared number of cells must stay below 2^52 (about 67 "
+                         "million cells in one sample); split the cells into more samples with the sample argument")
 
     return None
 
@@ -159,12 +163,12 @@ def kernel_type(K, memory_gb=None, factored=True):
     if factored and need["memory"] <= budget:
         return "memory"
 
-    digits = 3
-    while digits < 8 and format_gb(need["exact"], digits) == format_gb(budget, digits):
-        digits += 1
-    raise MemoryError(f"scoring needs about {format_gb(need['exact'], digits)} of memory"
-                      + (f" ({format_gb(need['memory'], digits)} in memory mode)" if factored else "")
-                      + f" but {format_gb(budget, digits)} is available"
+    least = need["memory"] if factored else need["exact"]
+    available = (f" but {format_gb(budget)} is available" if format_gb(least) != format_gb(budget)
+                 else ", slightly more than is available")
+    raise MemoryError(f"scoring needs about {format_gb(need['exact'])} of memory"
+                      + (f" ({format_gb(need['memory'])} in memory mode)" if factored else "")
+                      + available
                       + (": memory mode needs an influence matrix factored by method \"woodbury\" (data with no more cells than "
                          "interactions of two or more genes get a full matrix)" if not factored else "")
                       + "; give more with the memory_gb argument, or split the cells into more samples (this changes the results: cells "

@@ -16,8 +16,8 @@ from hypercom import kernel
 from hypercom import score
 
 TERMS = ["frac", "pct_min", "max", "balance", "purity"]
-CACHE_BUDGET = 24 << 20
-GRID_ENTRY_BYTES = 10
+CACHE_BUDGET = kernel.CORE["cache_budget"]
+GRID_ENTRY_BYTES = kernel.CORE["grid_entry_bytes"]
 
 
 def r_mean(x):
@@ -27,12 +27,18 @@ def r_mean(x):
 
 
 def gini_impurity(counts):
-    """Gini impurity of labels from their counts: the probability that a label drawn at random is mislabelled"""
+    """Gini impurity of labels from their counts: the probability that a label drawn at random is mislabelled
+
+    The products are summed correctly rounded (math.fsum), as R's long double sum gives them: with 3 or more labels a double sum
+    can be 1 ulp off, and cells spread evenly over the groups then get a purity of ~1e-16 instead of 0."""
     counts = np.asarray(counts, dtype=np.float64)
     counts = counts[counts > 0]
     total = counts.sum()
+    if total <= 0:
+        return 0.0
+    p = counts / total
 
-    return float(np.sum((counts / total) * (1 - counts / total))) if total > 0 else 0.0
+    return math.fsum((p * (1 - p)).tolist())
 
 
 def group_purity(groups, gini_max):
@@ -145,7 +151,7 @@ def bound_balance(n, t0, t1):
 
 def pair_keys(ligands, subunits):
     """Name pairs by their genes: the ligand and its receptor subunits, in order, tab-separated"""
-    return ["\t".join([lig] + list(sub)) for lig, sub in zip(ligands, subunits)]
+    return ["\t".join([lig] + list(sub)) for lig, sub in zip(ligands, subunits, strict=True)]
 
 
 def lrs_subunits(lrs):
@@ -167,7 +173,7 @@ def pair_grids(ligands, receptors):
     """The distinct (ligand, receptor subunit) grids of pairs, in order of first appearance by receptor column"""
     grids = []
     for col in range(receptors.shape[1]):
-        for lig, rec in zip(ligands, receptors[:, col]):
+        for lig, rec in zip(ligands, receptors[:, col], strict=True):
             if not pd.isna(rec):
                 grids.append((lig, str(rec)))
 
@@ -416,7 +422,7 @@ def score_priority(terms, weight=1):
     total = math.fsum(w)
     out = np.empty(len(terms))
     for i, row in enumerate(np.asarray(terms, dtype=np.float64)):
-        logs = [r_log(t) * wk for t, wk in zip(row, w) if wk != 0]
+        logs = [r_log(t) * wk for t, wk in zip(row, w, strict=True) if wk != 0]
         s = math.fsum(logs) if not any(math.isnan(v) for v in logs) else math.nan
         out[i] = cr_exp(s / total) if not math.isnan(s) else math.nan
 

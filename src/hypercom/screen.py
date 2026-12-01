@@ -7,6 +7,7 @@ import numpy as np
 from hypercom import score
 from hypercom import screen_cpu
 from hypercom import terms as terms_step
+from hypercom import utils
 
 MARGIN = 1e-12
 
@@ -30,8 +31,7 @@ def screen_grids(inf_mat, layout, ligands, receptors, threads=1, backend="cpu", 
         A dict of four cell x grid arrays, sender_lo, sender_hi, receiver_lo and receiver_hi, rows in metadata cell order
     """
     if any(x is None for x in list(ligands) + list(receptors)):
-        raise ValueError("screening needs a ligand and a receptor for every grid: the network score (no ligand or receptor) is scored, "
-                         "not screened")
+        raise utils.internal_error("screen_grids given the network grid, which is scored, not screened")
     A, B, lig, rec = inputs if inputs is not None else score.grid_inputs(inf_mat, layout, ligands, receptors)
     if layout.lam is not None:
         from hypercom import f2

@@ -4,7 +4,6 @@ from __future__ import annotations
 import dataclasses
 import glob
 import os
-import warnings
 from collections.abc import Sequence
 
 import anndata
@@ -47,7 +46,8 @@ class HyperComResult:
 
 
 def check_run_cells(X, cells, metadata, sample, group, memory_gb, inf_mat_method, interactions):
-    """Stop before any file is written when expressing cells have a missing or "gene" sample or group, or scoring cannot fit"""
+    """Stop before any file is written when expressing cells have a missing or "gene" sample or group, when scoring cannot fit, or
+    when a sample has fewer than 2 expressing cells"""
     expressing = cells[np.asarray((X > 0).sum(axis=1)).ravel() > 0]
     rows = metadata.loc[expressing]
     sample_vals = metadata_step.label_values(rows, sample, "all")
@@ -55,6 +55,21 @@ def check_run_cells(X, cells, metadata, sample, group, memory_gb, inf_mat_method
     metadata_step.check_labels(sample_vals, group_vals)
     factored = inf_mat_method == "woodbury" and interactions < len(expressing)
     kernel.kernel_type(kernel.cell_pairs(pd.Series(sample_vals).value_counts().to_numpy()), memory_gb, factored)
+    metadata_step.check_sample_sizes(sample_vals)
+
+
+def warn_stale(outdir, weights):
+    """Warn when outdir/6.priority holds priority files this run will not replace (of other weights, or any when it ranks no pairs)"""
+    wanted = {prioritize_step.priority_filename(w) for w in weights}
+    stale = sorted(os.path.basename(f) for f in glob.glob(os.path.join(outdir, STEP_FILES["priority"], "priority.*.csv"))
+                   if os.path.basename(f) not in wanted)
+    if stale and weights:
+        utils.warn("outdir already holds priorities of other weights, which are kept: " + ", ".join(stale))
+    elif stale:
+        utils.warn("outdir already holds priorities of an earlier run, which are kept although this run ranks no pairs "
+                   "(prioritize=False): " + ", ".join(stale) + "; delete them, or give another outdir")
+
+    return None
 
 
 def run(lrdb: pd.DataFrame, counts, metadata: pd.DataFrame | None = None, *, sample: str | None = None, group: str | None = None,
@@ -107,44 +122,37 @@ def run(lrdb: pd.DataFrame, counts, metadata: pd.DataFrame | None = None, *, sam
     lrdb = preprocess.clean_lrdb(lrdb)
     if metadata is not None or any(x is not None for x in (sample, group, keep)):
         metadata_step.check_columns(metadata, sample, group, keep)
+    keep = metadata_step.keep_columns(keep)
     weights = prioritize_step.check_weights(weights)
+    seed = prioritize_step.check_seed(seed)
     for flag, name in [(significance, "significance"), (exact_priority, "exact_priority"), (resume, "resume"),
                        (prioritize, "prioritize"), (verbose, "verbose")]:
         utils.check_flag(flag, name)
     kernel.check_memory(memory_gb)
     utils.check_outdir(outdir)
     influence.check_restart(r)
-    if inf_mat_method not in ("woodbury", "lu", "chol"):
-        raise ValueError("inf_mat_method must be \"woodbury\", \"lu\" or \"chol\"")
+    inf_mat_method = influence.check_method(inf_mat_method, "inf_mat_method")
     threads = utils.get_threads(threads)
     backend = score.choose_backend(backend)
-    X, cells, genes = utils.read_counts(counts, layer)
+    lr_genes = preprocess.lrdb_genes(lrdb)
+    X, cells, genes = utils.read_counts(counts, layer, lr_genes)
     if metadata is None:
-        if pd.Index(cells).duplicated().any():
-            raise ValueError("counts needs distinct cell names as row names")
         metadata = pd.DataFrame(index=cells)
     meta_cells = pd.Index(metadata.index.astype(str))
     in_metadata = pd.Index(cells).isin(meta_cells)
     if not in_metadata.any():
         if pd.Index(genes).isin(meta_cells).any():
-            raise ValueError("counts has cells as columns: give a cell x gene table (AnnData orientation), e.g. counts.T")
+            raise ValueError(preprocess.TRANSPOSED)
         raise ValueError("no cell of counts is a row name of metadata: the row names of metadata must be the cell names of the counts")
-    if prioritize and outdir is not None:
-        wanted = {prioritize_step.priority_filename(w) for w in weights}
-        stale = sorted(os.path.basename(f) for f in glob.glob(os.path.join(outdir, "6.priority", "priority.*.csv"))
-                       if os.path.basename(f) not in wanted)
-        if stale:
-            warnings.warn("outdir already holds priorities of other weights, which are kept: " + ", ".join(stale))
+    hypergraph.check_cell_names(cells)
+    if outdir is not None:
+        warn_stale(outdir, weights if prioritize else [])
     if not in_metadata.all():
-        warnings.warn(f"{int((~in_metadata).sum())} cells of counts are not in metadata and are left out")
+        utils.warn(f"{int((~in_metadata).sum())} cells of counts are not in metadata and are left out")
     metadata = metadata.set_axis(meta_cells, axis=0)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)
-        counts_ad = anndata.AnnData(X=X[np.flatnonzero(in_metadata)], obs=pd.DataFrame(index=cells[in_metadata]),
-                                    var=pd.DataFrame(index=genes))
 
-    cc_counts = preprocess.filter_counts(counts_ad, lrdb, outfile=None)
-    lrs = preprocess.generate_lrs_table(cc_counts, lrdb, outfile=None)
+    cc_counts = preprocess.filter_lr_genes(X[np.flatnonzero(in_metadata)], cells[in_metadata], genes, lr_genes)
+    lrs = preprocess.lrs_expressed(cc_counts, lrdb)
     if len(lrs) == 0:
         raise ValueError(f"no interaction of lrdb has all its genes expressed in counts ({cc_counts.shape[1]} of its genes are): check that "
                          "lrdb is of the species of counts (load_lrdb(\"mouse\") or load_lrdb(\"human\")) and that counts is cell x gene")
@@ -156,22 +164,26 @@ def run(lrdb: pd.DataFrame, counts, metadata: pd.DataFrame | None = None, *, sam
         cc_counts.write_h5ad(path("counts"))
     if verbose:
         print(f"{cc_counts.shape[1]} ligand and receptor genes expressed; {len(lrs)} interactions of lrdb have all their genes expressed")
-    hyperedges = hypergraph.generate_hyperedges(cc_counts, lrs, outfile=path("hyperedges"))
+    hyperedges = hypergraph.hyperedge_table(cc_counts, lrs)
+    if outdir is not None:
+        hyperedges.to_csv(path("hyperedges"), index=False)
     adj = hypergraph.generate_adjacency_matrix(hyperedges, outfile=path("adj"))
     lrs = lrs.loc[preprocess.lrs_in_graph(lrs, adj.nodes)].reset_index(drop=True)
     if outdir is not None:
         lrs.to_csv(path("lrs"), index=False)
     n_cells = int(pd.Index(adj.nodes).isin(cc_counts.obs_names).sum())
     del cc_counts, hyperedges
-    inf_mat = influence.generate_inf_mat(adj, r=r, method=inf_mat_method, threads=threads, outfile=path("inf_mat"))
+    inf_mat = influence.influence_of(adj, r, inf_mat_method, threads)
+    if outdir is not None:
+        inf_mat.save(path("inf_mat"))
     if verbose:
         print(f"Hypergraph of {n_cells} cells and {len(adj.nodes) - n_cells} genes; influence matrix made (method \"{inf_mat_method}\")")
     meta = metadata_step.generate_metadata(inf_mat, metadata, sample=sample, group=group, keep=keep, outfile=path("metadata"))
     priority = None
     if prioritize:
-        priority = prioritize_step.prioritize_lr(lrs, adj, inf_mat, meta, weights=weights, significance=significance, seed=seed,
-                                            exact_priority=exact_priority, threads=threads, memory_gb=memory_gb, resume=resume,
-                                            verbose=verbose, outdir=path("priority"), backend=backend)
+        utils.check_outdir(path("priority"))
+        priority = prioritize_step.rank_pairs(lrs, adj, inf_mat, meta, weights, significance, seed, exact_priority, threads, memory_gb,
+                                              resume, verbose, path("priority"), None, backend)
     if verbose:
         print("Done" + ("" if prioritize else " (pairs not ranked: prioritize=False)")
               + (f": results in {outdir}" if outdir is not None else ""))
@@ -191,15 +203,16 @@ def scanpy_counts(adata, layer=None, use_raw=None):
     """
     if layer is not None:
         if use_raw:
-            raise ValueError("give layer or use_raw, not both")
+            raise ValueError("give layer or use_raw=True, not both")
         if layer not in adata.layers:
-            raise ValueError(f"layer \"{layer}\" is not a layer of adata; its layers: " + ", ".join(adata.layers.keys()))
+            raise ValueError(f"layer \"{layer}\" is not a layer of adata; its layers: " + (", ".join(adata.layers.keys()) or "none")
+                             + " (layer=None reads adata.raw or X)")
         return anndata.AnnData(X=adata.layers[layer], obs=pd.DataFrame(index=adata.obs_names), var=pd.DataFrame(index=adata.var_names))
     if use_raw is None:
         use_raw = adata.raw is not None and (adata.raw.n_vars > adata.n_vars or has_negative(adata.X))
     if use_raw:
         if adata.raw is None:
-            raise ValueError("use_raw=True but adata.raw is None")
+            raise ValueError("use_raw=True but adata has no raw counts (adata.raw is None): give use_raw=None, or a layer of counts")
         return anndata.AnnData(X=adata.raw.X, obs=pd.DataFrame(index=adata.obs_names), var=pd.DataFrame(index=adata.raw.var_names))
 
     return adata
@@ -230,8 +243,8 @@ def run_scanpy(adata, lrdb: pd.DataFrame, *, sample: str | None = None, group: s
         keep: More adata.obs columns to keep in the metadata, or None
         layer: The layer of counts to read, or None
         use_raw: Whether to read adata.raw; None decides as above
-        key_added: The adata.uns key for the results ({"priority": {weight name: dataframe}, "params": {...}}), or None to store
-            nothing
+        key_added: The adata.uns key for the results ({"priority": {weight name: dataframe}, "params": {...}}; receptor columns with
+            missing subunits stored as categoricals, so adata.write_h5ad() works), or None to store nothing
         **kwargs: Further arguments of `run` (weights, significance, seed, threads, memory_gb, outdir, ...)
     Returns:
         A HyperComResult
@@ -239,12 +252,23 @@ def run_scanpy(adata, lrdb: pd.DataFrame, *, sample: str | None = None, group: s
     counts = scanpy_counts(adata, layer, use_raw)
     res = run(lrdb, counts, adata.obs, sample=sample, group=group, keep=keep, **kwargs)
     if key_added is not None and res.priority is not None:
-        adata.uns[key_added] = {"priority": {prioritize_step.weight_name(w): df for w, df in res.priority.items()},
+        adata.uns[key_added] = {"priority": {prioritize_step.weight_name(w): h5ad_ready(df) for w, df in res.priority.items()},
                                 "params": {"sample": sample, "group": group, "layer": layer,
                                            "weights": [float(w) for w in res.priority],
                                            "significance": bool(kwargs.get("significance", False))}}
 
     return res
+
+
+def h5ad_ready(df):
+    """A copy of a dataframe that adata.write_h5ad() can store: text columns with missing values (e.g. r2 of pairs without a second
+    receptor subunit) become categoricals, which keep the missing values"""
+    out = df.copy()
+    for col in out.columns:
+        if pd.api.types.is_object_dtype(out[col]) and out[col].isna().any():
+            out[col] = out[col].astype("category")
+
+    return out
 
 
 def add_scores(adata, scores: pd.DataFrame, key: str = "hypercom", columns: Sequence[str] = ("sender", "receiver", "hypercom")):

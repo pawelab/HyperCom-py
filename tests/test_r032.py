@@ -1,5 +1,6 @@
 """Scores, terms, screening bounds and priorities against R HyperCom 0.3.2, bit for bit: exact, default (screened real pairs) and
 memory mode"""
+import math
 import os
 
 import numpy as np
@@ -27,22 +28,18 @@ def want_priority(prefix, weight):
 
 
 @pytest.mark.parametrize("name", NAMES)
-@pytest.mark.parametrize("mode", ["exact", "memory"])
+@pytest.mark.parametrize("mode", ["exact", "memory", "dense"])
 def test_scores(fixture_steps, memory_gb, name, mode):
+    """Scores from R's woodbury factors (exact, memory mode) and from R's dense influence matrix (DenseInfluence)"""
     ligand, receptors = pair_of(name)
-    got = hypercom.score_hypercom(fixture_steps["inf_mat"], fixture_steps["metadata"], ligand, receptors, threads=2, backend="cpu",
+    inf_mat = fixture_steps["inf_mat"]
+    if mode == "dense":
+        F, rows, _ = read_dense(os.path.join(FIXTURE032, "infMat"))
+        inf_mat = hypercom.DenseInfluence(F, rows)
+    got = hypercom.score_hypercom(inf_mat, fixture_steps["metadata"], ligand, receptors, threads=2, backend="cpu",
                                   memory_gb=memory_gb if mode == "memory" else None)
     prefix = "memory_scores_" if mode == "memory" else "scores_"
     assert_same_scores(got, read_table(os.path.join(FIXTURE032, prefix + name + ".csv")))
-
-
-def test_scores_on_r_inf_mat(fixture_steps):
-    F, rows, _ = read_dense(os.path.join(FIXTURE032, "infMat"))
-    for name in NAMES:
-        ligand, receptors = pair_of(name)
-        got = hypercom.score_hypercom(hypercom.DenseInfluence(F, rows), fixture_steps["metadata"], ligand, receptors, threads=2,
-                                      backend="cpu")
-        assert_same_scores(got, read_table(os.path.join(FIXTURE032, "scores_" + name + ".csv")))
 
 
 @pytest.mark.parametrize("mode", ["exact", "memory"])
@@ -108,10 +105,22 @@ def test_screen_grids(fixture_steps, memory_gb, mode):
 
 
 def test_memory_tiles(fixture_steps, memory_gb):
-    from hypercom import f2
     kern = kernel.choose_kernel(fixture_steps["inf_mat"], fixture_steps["metadata"], memory_gb)
     assert kern.type == "memory"
     lam = score.make_layout(fixture_steps["inf_mat"], fixture_steps["metadata"], 2, kern).lam
     assert np.array_equal(lam.bytes, np.fromfile(os.path.join(FIXTURE032, "lambda_bytes.bin"), dtype=np.uint8))
     assert np.array_equal(lam.base, np.fromfile(os.path.join(FIXTURE032, "lambda_base.f64"), dtype="<i8"))
     assert np.array_equal(lam.toff, np.fromfile(os.path.join(FIXTURE032, "lambda_toff.f64"), dtype="<f8").astype(np.int64))
+
+
+def test_purity_sum_as_r():
+    """Purity sums the Gini products correctly rounded, as R's long double sum (cells spread evenly over 6, 11, 15 or 19 groups: R's
+    purity 0, a double sum's ~1e-16)"""
+    for k in range(2, 21):
+        for m in (1, 3, 7):
+            groups = np.array([f"g{i}" for i in range(k)] * m, dtype=object)
+            p = np.full(k, 1 / k)
+            want = max(0.0, (1 - 1 / k) - math.fsum((p * (1 - p)).tolist()))
+            assert terms.group_purity(groups, 1 - 1 / k) == want, (k, m)
+            if k in (6, 11, 15, 19):
+                assert want == 0.0

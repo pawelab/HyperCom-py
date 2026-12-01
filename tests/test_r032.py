@@ -1,5 +1,6 @@
 """Scores, terms, screening bounds and priorities against R HyperCom 0.3.2, bit for bit: exact, default (screened real pairs) and
 memory mode"""
+import math
 import os
 
 import numpy as np
@@ -115,3 +116,16 @@ def test_memory_tiles(fixture_steps, memory_gb):
     assert np.array_equal(lam.bytes, np.fromfile(os.path.join(FIXTURE032, "lambda_bytes.bin"), dtype=np.uint8))
     assert np.array_equal(lam.base, np.fromfile(os.path.join(FIXTURE032, "lambda_base.f64"), dtype="<i8"))
     assert np.array_equal(lam.toff, np.fromfile(os.path.join(FIXTURE032, "lambda_toff.f64"), dtype="<f8").astype(np.int64))
+
+
+def test_purity_sum_as_r():
+    """Purity sums the Gini products correctly rounded, as R's long double sum (cells spread evenly over 6, 11, 15 or 19 groups: R's
+    purity 0, a double sum's ~1e-16)"""
+    for k in range(2, 21):
+        for m in (1, 3, 7):
+            groups = np.array([f"g{i}" for i in range(k)] * m, dtype=object)
+            p = np.full(k, 1 / k)
+            want = max(0.0, (1 - 1 / k) - math.fsum((p * (1 - p)).tolist()))
+            assert terms.group_purity(groups, 1 - 1 / k) == want, (k, m)
+            if k in (6, 11, 15, 19):
+                assert want == 0.0

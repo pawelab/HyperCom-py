@@ -27,12 +27,18 @@ def r_mean(x):
 
 
 def gini_impurity(counts):
-    """Gini impurity of labels from their counts: the probability that a label drawn at random is mislabelled"""
+    """Gini impurity of labels from their counts: the probability that a label drawn at random is mislabelled
+
+    The products are summed correctly rounded (math.fsum), as R's long double sum gives them: with 3 or more labels a double sum
+    can be 1 ulp off, and cells spread evenly over the groups then get a purity of ~1e-16 instead of 0."""
     counts = np.asarray(counts, dtype=np.float64)
     counts = counts[counts > 0]
     total = counts.sum()
+    if total <= 0:
+        return 0.0
+    p = counts / total
 
-    return float(np.sum((counts / total) * (1 - counts / total))) if total > 0 else 0.0
+    return math.fsum((p * (1 - p)).tolist())
 
 
 def group_purity(groups, gini_max):

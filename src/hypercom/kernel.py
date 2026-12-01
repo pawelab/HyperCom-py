@@ -32,7 +32,7 @@ class Kernel:
 def check_memory(memory_gb):
     if memory_gb is not None and not (isinstance(memory_gb, (int, float, np.integer, np.floating)) and not isinstance(memory_gb, bool)
                                       and not np.isnan(memory_gb) and memory_gb > 0):
-        raise ValueError("memory_gb must be None or one positive number of gigabytes")
+        raise ValueError(f"memory_gb must be None or one positive number of gigabytes (e.g. memory_gb=32); got {memory_gb!r}")
 
     return None
 
@@ -109,7 +109,8 @@ def cell_pairs(sizes):
 
 def check_cell_pairs(sizes):
     if cell_pairs(sizes) >= 2.0 ** 52:
-        raise ValueError("too many cells per sample: the sum of squared sample sizes must stay below 2^52")
+        raise ValueError("too many cells per sample: the sum over samples of the squared number of cells must stay below 2^52 (about 67 "
+                         "million cells in one sample); split the cells into more samples with the sample argument")
 
     return None
 
@@ -161,12 +162,15 @@ def kernel_type(K, memory_gb=None, factored=True):
     if factored and need["memory"] <= budget:
         return "memory"
 
+    least = need["memory"] if factored else need["exact"]
     digits = 3
-    while digits < 8 and format_gb(need["exact"], digits) == format_gb(budget, digits):
+    while digits < 6 and format_gb(least, digits) == format_gb(budget, digits):
         digits += 1
+    available = (f" but {format_gb(budget, digits)} is available" if format_gb(least, digits) != format_gb(budget, digits)
+                 else f", slightly more than the {format_gb(budget, digits)} available")
     raise MemoryError(f"scoring needs about {format_gb(need['exact'], digits)} of memory"
                       + (f" ({format_gb(need['memory'], digits)} in memory mode)" if factored else "")
-                      + f" but {format_gb(budget, digits)} is available"
+                      + available
                       + (": memory mode needs an influence matrix factored by method \"woodbury\" (data with no more cells than "
                          "interactions of two or more genes get a full matrix)" if not factored else "")
                       + "; give more with the memory_gb argument, or split the cells into more samples (this changes the results: cells "

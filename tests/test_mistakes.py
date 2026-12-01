@@ -1,6 +1,7 @@
 """What a new user may get wrong, and the input checks of run() and the steps: each stops with a message that says what is wrong
 and what to do (before any file is written), or gives the results of the correct input"""
 import os
+import re
 import warnings
 
 import anndata
@@ -188,3 +189,15 @@ def test_warnings_point_at_the_call(fixture_inputs):
     with pytest.warns(UserWarning, match="cells of counts are not in metadata") as rec:
         run(fixture_inputs, metadata=metadata.iloc[1:], prioritize=False)
     assert rec[0].filename == __file__
+
+
+def test_memory_message_numbers_differ():
+    from hypercom import kernel
+    K = 1e8
+    for memory_gb, words in [(0.5, " but 0.5 GB is available"), (kernel.kernel_memory(K)["memory"] / 1e9 * (1 - 1e-9), "slightly more")]:
+        with pytest.raises(MemoryError) as err:
+            kernel.kernel_type(K, memory_gb)
+        text = str(err.value)
+        assert words in text and "give more with the memory_gb argument" in text
+        numbers = re.findall(r"([0-9.,]+) GB", text)
+        assert len(numbers) == 3 and (numbers[1] != numbers[2] or "slightly more" in text)

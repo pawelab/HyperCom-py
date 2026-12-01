@@ -76,7 +76,7 @@ def grid_cells(inf_mat, metadata):
         A GridLayout
     """
     if metadata["sample"].isna().any():
-        raise ValueError("metadata has missing samples: make it with generate_metadata")
+        raise ValueError("metadata has missing samples: make metadata with generate_metadata")
     is_cell = (metadata["sample"].astype(object) != "gene").to_numpy()
     if not is_cell.any():
         raise ValueError("metadata has no cells: make it with generate_metadata from metadata whose row names are the cell names")
@@ -84,7 +84,8 @@ def grid_cells(inf_mat, metadata):
     index = pd.Index(inf_mat.nodes)
     node_idx = index.get_indexer(cells)
     if (node_idx < 0).any() or len(np.unique(node_idx)) != len(node_idx):
-        raise ValueError("metadata cells must be distinct nodes of inf_mat: make it with generate_metadata")
+        raise ValueError("the cells of metadata must be distinct nodes of inf_mat: make metadata with generate_metadata from the same "
+                         "inf_mat")
     codes, n_samples = sample_codes(metadata["sample"][is_cell].reset_index(drop=True))
     by_node = np.argsort(node_idx, kind="stable")
     order = by_node[np.argsort(codes[by_node], kind="stable")]
@@ -370,7 +371,8 @@ def choose_backend(backend):
     except ImportError:
         available = False
     if backend == "gpu" and not available:
-        raise RuntimeError("backend=\"gpu\" needs CuPy and a CUDA GPU of compute capability 8.0 or newer (pip install hypercom[gpu])")
+        raise RuntimeError("backend=\"gpu\" needs CuPy and a CUDA GPU of compute capability 8.0 or newer (pip install \"hypercom[gpu]\"); "
+                           "without them use backend=\"auto\" or \"cpu\"")
 
     if backend == "gpu":
         return "gpu"

@@ -137,9 +137,9 @@ cannot be resumed in Python or the reverse.
 - **Same as R, given the same influence matrix.** The scoring and screening kernels are the R package's C++ code, compiled into this
   package. Started from R's influence matrix, the scores, priorities, p-values and order are R's to the last bit (the test suite
   checks this against R's outputs).
-- **Python's own influence matrix can differ from R's in the last bits** (about 1e-16): it inverts a matrix with a different
-  LAPACK library. On most data this changes nothing; on tiny or heavily tied samples it can move a cell's rank, and so a score or a
-  p-value slightly.
+- **Python's own influence matrix is R's to the bit**: both invert it with the same C++ code, not a LAPACK library (exception: R
+  built by GCC on 64-bit ARM Linux fuses multiply-adds, last bits). R HyperCom 0.3.2 used R's LAPACK, so its matrices differ from
+  today's in the last bits (about 1e-14).
 - **P-values use numpy's random numbers**, so with the same `seed` they differ from R's by sampling. To get R's p-values, pass R's
   background pairs: `hypercom.prioritize_lr(..., background=r_background)`.
 - Results do not depend on `threads` or `backend`.

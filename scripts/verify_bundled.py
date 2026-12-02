@@ -8,10 +8,10 @@ the last bit where R's exp (its C runtime's) is not correctly rounded (max relat
 1-5) must agree with R's seed 1 like R's seeds 2-6 do (two-sided Mann-Whitney p >= 0.05 on the mean |p| difference and the share
 of p_adj < 0.05 calls that differ; R seeds from code/export_py_seed_spread.R).
 
-The influence matrix is the one step whose last bits depend on the computer (LAPACK's inverse; tests/conftest.py). On the reference
-computer (HYPERCOM_REFERENCE_MACHINE=1, the desktop) it must equal R's to the bit and the later steps start from the port's own;
-elsewhere it must be within conftest.INFMAT_RTOL and the later steps start from R 0.3.2's woodbury factors (factors_* in the
-reference directory, code/export_py_factors032.R ... full), so every other check stays exact on any computer.
+The influence matrix: R 0.3.2's came from LAPACK's inverse (last bits depend on the computer); R and the port now share the core's
+(tests/conftest.py). The port's own must have the factors of R with the core's inverse to the bit (factors_core_Z.f64,
+code/export_py_core_z.R ... full) and be within conftest.INFMAT_RTOL of R 0.3.2's; the later steps start from R 0.3.2's woodbury
+factors (factors_* in the reference directory, code/export_py_factors032.R ... full), so every other check stays exact on any computer.
 """
 import os
 import sys
@@ -85,14 +85,10 @@ def verify(ref, threads, backend):
     check(rows, "1 lrs differ from R (cells)", differ_text(res.lrs, lrs), 0, s)
     F, nodes, _ = conftest.read_dense(os.path.join(ref, "infMat"))
     check(rows, "3 nodes differ", int(np.sum(res.inf_mat.nodes != nodes)), 0)
-    if conftest.REFERENCE_MACHINE:
-        check(rows, "4 influence matrix entries differ", differ(res.inf_mat.to_dense(), F), 0)
-        inf_mat = res.inf_mat
-    else:
-        check(rows, "4 influence matrix max rel (not the reference computer)", conftest.max_rel(res.inf_mat.to_dense(), F),
-              conftest.INFMAT_RTOL)
-        inf_mat = conftest.r_factors(res.adj, ref)
-        check(rows, "4 R's factors' influence matrix entries differ", differ(inf_mat.to_dense(), F), 0)
+    check(rows, "4 woodbury Z entries differ from R's (core inverse)", differ(res.inf_mat.Zt, conftest.r_core_zt(ref)), 0)
+    check(rows, "4 influence matrix max rel to R 0.3.2's (LAPACK)", conftest.max_rel(res.inf_mat.to_dense(), F), conftest.INFMAT_RTOL)
+    inf_mat = conftest.r_factors(res.adj, ref)
+    check(rows, "4 R 0.3.2's factors' influence matrix entries differ", differ(inf_mat.to_dense(), F), 0)
     md = read("metadata.csv")
     check(rows, "5 metadata cells differ", differ_text(res.metadata, md), 0)
 

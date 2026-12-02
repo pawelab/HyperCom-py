@@ -45,6 +45,9 @@ struct HSlots {
 };
 // Delta (N) from the row sums, and C's lower triangle into C (E x E, column-major, zero-filled)
 void woodbury_delta_c(const HSlots &H, const double *rs, size_t nrs, double r, int threads, double *delta, double *C, hc::InterruptFn check);
+// C^-1 in place of C's lower triangle (E x E column-major; core/chol.h): whether C is positive definite, its failing column (1-based),
+// the reciprocal condition number
+bool spd_inverse(double *C, size_t E, int threads, size_t &column, double &rcond, hc::InterruptFn check);
 // Z = C^-1 Y' D into Z (E x N column-major, zero-filled); Cinv whole
 void woodbury_z(const HSlots &H, const double *delta, const double *Cinv, const double *rs, int threads, double *Z, hc::InterruptFn check);
 // F[rows, cols] into out (column-major, nr x nc)

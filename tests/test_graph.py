@@ -6,7 +6,7 @@ import pandas as pd
 import pytest
 
 import hypercom
-from conftest import FIXTURE, FIXTURE032, INFMAT_RTOL, REFERENCE_MACHINE, max_rel, read_dense, read_sparse, read_table
+from conftest import FIXTURE, FIXTURE032, INFMAT_RTOL, max_rel, r_core_zt, read_dense, read_sparse, read_table
 
 
 def test_filter_counts(fixture_steps):
@@ -40,14 +40,14 @@ def test_adjacency(fixture_steps):
 
 
 def test_inf_mat_is_r032(fixture_steps):
-    """The port's own influence matrix is R's: to the bit on the reference computer, within INFMAT_RTOL on others (LAPACK's
-    last bits); R's factors give R's matrix to the bit anywhere"""
+    """The port's own influence matrix is R's: its factors to the bit (R with the core's inverse, any computer), within INFMAT_RTOL
+    of R 0.3.2's (LAPACK); R 0.3.2's factors give R 0.3.2's matrix to the bit"""
     want, rows, cols = read_dense(os.path.join(FIXTURE032, "infMat"))
     got = fixture_steps["inf_mat_py"]
     assert list(got.nodes) == list(rows)
     assert max_rel(got.to_dense(), want) <= INFMAT_RTOL
-    if REFERENCE_MACHINE:
-        assert np.array_equal(got.to_dense(), want)
+    assert np.array_equal(got.Zt, r_core_zt())
+    assert np.array_equal(got.delta, fixture_steps["inf_mat"].delta)
     assert np.array_equal(fixture_steps["inf_mat"].to_dense(), want)
 
 

@@ -3,7 +3,8 @@
 The woodbury factors and blocks are the R package's, from the shared C++ core (hypercom._core; src/core/influence.h): every entry is
 summed over its node's hyperedges in ascending order, so entries that are equal in exact arithmetic (cells with the same genes) come
 out equal to the bit, and exactly tied scores stay tied as in R. BLAS products would round them differently by position and break
-those ties. The inverse of the hyperedge matrix is scipy's LAPACK (dpotrf, dpocon, dpotri), as R's is its own.
+those ties. The inverse of the hyperedge matrix is the core's too (src/core/chol.h, no LAPACK), so the factors are R's to the bit on every
+computer.
 """
 import numpy as np
 import scipy.linalg
@@ -137,21 +138,31 @@ def solve_lu(A, rs, r):
     return r * F
 
 
-def solve_chol(A, rs, r):
+def solve_chol(A, rs, r, threads=1, core=False):
+    """F = r D^-1/2 S^-1 D^1/2 with S = I - (1 - r) D^-1/2 A D^-1/2, in R's arithmetic; S^-1 by scipy's LAPACK, or by the core's
+    inverse (core=True: woodbury's dense matrix on small data, R's to the bit)"""
     s = 1 / np.sqrt(rs)
-    S = -(1 - r) * (A * s[:, None] * s[None, :])
+    S = -(1 - r) * (A * s[None, :] * s[:, None])  # entry (i, j), i > j: R's ((A_ij s_j) s_i) (1 - r) of its upper triangle
     S[np.diag_indices_from(S)] += 1
-    anorm = np.abs(S).sum(axis=0).max()
-    try:
-        c, lower = scipy.linalg.cho_factor(S, check_finite=False)
-    except np.linalg.LinAlgError:
-        raise ValueError("the influence matrix cannot be computed by method \"chol\": its system is not positive definite; use "
-                         "method=\"lu\" (inf_mat_method=\"lu\" in run())") from None
-    rcond, info = scipy.linalg.lapack.dpocon(c, anorm, uplo="L" if lower else "U")
-    check_rcond(rcond)
-    Sinv = scipy.linalg.cho_solve((c, lower), np.eye(len(rs)), check_finite=False)
+    if core:
+        Sinv = np.asfortranarray(S)
+        positive_definite, column, rcond = _core.spd_inverse(Sinv, threads)
+        if not positive_definite:
+            raise ValueError("the influence matrix cannot be computed by method \"woodbury\": its system is not positive definite; use "
+                             "method=\"lu\" (inf_mat_method=\"lu\" in run())")
+        check_rcond(rcond)
+    else:
+        anorm = np.abs(S).sum(axis=0).max()
+        try:
+            c, lower = scipy.linalg.cho_factor(S, check_finite=False)
+        except np.linalg.LinAlgError:
+            raise ValueError("the influence matrix cannot be computed by method \"chol\": its system is not positive definite; use "
+                             "method=\"lu\" (inf_mat_method=\"lu\" in run())") from None
+        rcond, info = scipy.linalg.lapack.dpocon(c, anorm, uplo="L" if lower else "U")
+        check_rcond(rcond)
+        Sinv = scipy.linalg.cho_solve((c, lower), np.eye(len(rs)), check_finite=False)
 
-    return (r * s)[:, None] * Sinv / s[None, :]
+    return (Sinv * (r * s)[:, None]) * (1 / s)[None, :]
 
 
 def influence_factors(adj, rs, r, threads=1):
@@ -174,22 +185,15 @@ def influence_factors(adj, rs, r, threads=1):
     hp, hi, hx = csc_slots(adj.H)
     rs = np.ascontiguousarray(rs, dtype=np.float64)
     delta = np.empty(N)
-    L = np.zeros((E, E), order="F")
-    _core.woodbury_delta_c(hp, hi, hx, N, rs, float(r), threads, delta, L)
-    S = np.tril(L) + np.tril(L, -1).T
-    anorm = np.abs(S).sum(axis=0).max()
-    chol, info = scipy.linalg.lapack.dpotrf(L, lower=1, clean=1)
-    if info != 0:
+    Cinv = np.zeros((E, E), order="F")
+    _core.woodbury_delta_c(hp, hi, hx, N, rs, float(r), threads, delta, Cinv)
+    positive_definite, column, rcond = _core.spd_inverse(Cinv, threads)
+    if not positive_definite:
         raise ValueError("the influence matrix cannot be factored by method \"woodbury\": its hyperedge matrix is not positive definite; "
                          "use method=\"lu\" (inf_mat_method=\"lu\" in run())")
-    rcond, info = scipy.linalg.lapack.dpocon(chol, anorm, uplo="L")
     check_rcond(rcond)
-    Cinv, info = scipy.linalg.lapack.dpotri(chol, lower=1)
-    if info != 0:
-        raise utils.internal_error(f"LAPACK dpotri info {info}")
-    Cinv = np.tril(Cinv) + np.tril(Cinv, -1).T  # symmetric: its transpose is the Fortran-ordered copy
     Zt = np.zeros((N, E))
-    _core.woodbury_z(hp, hi, hx, N, delta, Cinv.T, rs, threads, Zt.T)
+    _core.woodbury_z(hp, hi, hx, N, delta, Cinv, rs, threads, Zt.T)
 
     return Influence(adj.H, rs, delta, Zt, r, adj.nodes, threads)
 
@@ -269,8 +273,10 @@ def influence_of(adj, r, method, threads):
         inf_mat = influence_factors(adj, rs, r, utils.get_threads(threads))
     elif method == "lu":
         inf_mat = DenseInfluence(solve_lu(adj.to_dense(), rs, r), adj.nodes)
-    else:
+    elif method == "chol":
         inf_mat = DenseInfluence(solve_chol(adj.to_dense(), rs, r), adj.nodes)
+    else:
+        inf_mat = DenseInfluence(solve_chol(adj.to_dense(), rs, r, utils.get_threads(threads), core=True), adj.nodes)
 
     return inf_mat
 

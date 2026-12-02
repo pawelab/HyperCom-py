@@ -1,4 +1,4 @@
-commit b1b8969125ed16ea303981f8b5a8685e47d55f42
+commit 1afc1f0398e270aafb54728c9393b68622150782
 hypercom/keys.h 888dba89c8837af90a26b56cd2f55d3a
 hypercom/gpu/common.cuh df6bd3f55183cb765e6d0cc4f032cb2b
 hypercom/gpu/grid.cuh ca205cf5d14f17720868a73384f04db4

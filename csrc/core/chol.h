@@ -49,10 +49,10 @@ const size_t CHOL_TILE = 8;             // steps 1 and 3: 4 x 4 blocks per side 
 template <bool ADD> inline void tile4(const double *a, const double *b, size_t n, double *acc){
 #ifdef HYPERCOM_X86
   __m128d c[8];
-  for(int u = 0; u < 8; ++u) c[u] = _mm_loadu_pd(acc + 2 * u);
+  for(size_t u = 0; u < 8; ++u) c[u] = _mm_loadu_pd(acc + 2 * u);
   for(size_t p = 0; p < n; ++p, a += 4, b += 4){
     const __m128d lo = _mm_loadu_pd(a), hi = _mm_loadu_pd(a + 2);
-    for(int u = 0; u < 4; ++u){
+    for(size_t u = 0; u < 4; ++u){
       const __m128d bu = _mm_load1_pd(b + u);
       if(ADD){
         c[2 * u] = _mm_add_pd(c[2 * u], _mm_mul_pd(lo, bu));
@@ -63,11 +63,11 @@ template <bool ADD> inline void tile4(const double *a, const double *b, size_t n
       }
     }
   }
-  for(int u = 0; u < 8; ++u) _mm_storeu_pd(acc + 2 * u, c[u]);
+  for(size_t u = 0; u < 8; ++u) _mm_storeu_pd(acc + 2 * u, c[u]);
 #else
   for(size_t p = 0; p < n; ++p, a += 4, b += 4){
-    for(int u = 0; u < 4; ++u){
-      for(int t = 0; t < 4; ++t){
+    for(size_t u = 0; u < 4; ++u){
+      for(size_t t = 0; t < 4; ++t){
         const double ab = a[t] * b[u];
         acc[t + 4 * u] = ADD ? acc[t + 4 * u] + ab : acc[t + 4 * u] - ab;
       }

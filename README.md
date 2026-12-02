@@ -22,8 +22,9 @@ Python 3.10 or newer.
 From a clone, `pip install ".[scanpy]"` or `pip install ".[gpu]"` adds the extras.
 
 About the GPU install:
-- `[ctk]` matters: it adds NVIDIA's CUDA compiler (NVRTC) as pip packages, about 2.3 GB. HyperCom builds its GPU kernels at run time,
-  so `cupy-cuda12x` alone cannot run them. A CUDA 12 toolkit installed on its own works too.
+- `[ctk]` matters: it adds NVIDIA's CUDA compiler (NVRTC) and headers as pip packages, about 2.3 GB. HyperCom builds its GPU kernels
+  at run time, so `cupy-cuda12x` alone cannot run them. A CUDA 12 toolkit installed on its own works too.
+- CuPy may warn "CUDA path could not be detected" when it is imported; with `[ctk]` that is harmless.
 - The NVIDIA driver must support CUDA 12: version 527.41 or newer on Windows, 525.60.13 on Linux (NVIDIA's minimums, not tested here;
   tested with 621).
 - The first GPU run compiles the kernels (15 to 30 seconds); later runs load them from CuPy's cache.

@@ -24,28 +24,16 @@ on the CPU, with a message.
 """
 import os
 
-import warnings
-
 import numpy as np
+
+try:
+    import cupy as cp
+except ImportError:
+    cp = None
 
 from hypercom import buckets
 from hypercom import score
 from hypercom import screen_cpu
-
-
-def import_cupy():
-    """CuPy, or None when it is not installed. Without a CUDA toolkit CuPy warns at import on Windows that it found no CUDA path; the
-    pip packages of cupy-cuda12x[ctk] serve instead, and gpu_status names what is missing if they do not, so that warning is dropped"""
-    try:
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", message="CUDA path could not be detected")
-            import cupy
-    except ImportError:
-        return None
-    return cupy
-
-
-cp = import_cupy()
 
 MEMORY_FRACTION = 0.8
 TR = 256
@@ -177,8 +165,9 @@ def first_line(e):
 
 def check_gpu():
     """(True, "") when the GPU backend can run, else (False, what is missing): CuPy, a CUDA GPU of compute capability 8.0 or newer
-    (the kernels' shared memory needs 96 KB a block), and NVRTC, the CUDA compiler the kernels are built with at run time (a tiny
-    kernel compiled to check: without the CUDA toolkit or the pip packages of cupy-cuda12x[ctk], CuPy runs but cannot compile)"""
+    (the kernels' shared memory needs 96 KB a block), and NVIDIA's compiler (NVRTC) with the CUDA headers, as the kernels are built at
+    run time (a tiny kernel compiled to check: without a CUDA toolkit or the pip packages of cupy-cuda12x[ctk], CuPy runs but cannot
+    compile)"""
     if cp is None:
         return False, f"CuPy is not installed ({INSTALL})"
     try:
@@ -192,7 +181,8 @@ def check_gpu():
     try:
         cp.RawKernel("extern \"C\" __global__ void hc_probe(int *x) { x[0] = 1; }", "hc_probe").compile()
     except Exception as e:
-        return False, f"CuPy cannot compile the GPU kernels, NVRTC is missing ({first_line(e)}); {INSTALL} installs it"
+        return False, (f"CuPy cannot compile the GPU kernels ({first_line(e)}); without a CUDA toolkit, {INSTALL} adds NVIDIA's compiler "
+                       "and headers")
 
     return True, ""
 

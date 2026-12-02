@@ -450,11 +450,11 @@ def test_run_anndata_says_it_reads_raw(fixture_inputs, capsys):
 
 
 def test_gpu_without_compiler_says_what_to_install(fixture_inputs, want, monkeypatch):
-    """CuPy installed without NVRTC (pip install cupy-cuda12x alone): backend="gpu" stops naming the install line, "auto" runs on the
-    CPU with one warning per process"""
+    """CuPy installed without NVIDIA's compiler and headers (pip install cupy-cuda12x alone): backend="gpu" stops naming the install
+    line, "auto" runs on the CPU with one warning per process"""
     from hypercom import kernel_gpu
     from hypercom import score
-    why = f"CuPy cannot compile the GPU kernels, NVRTC is missing (RuntimeError: ...); {kernel_gpu.INSTALL} installs it"
+    why = f"CuPy cannot compile the GPU kernels (RuntimeError: ...); without a CUDA toolkit, {kernel_gpu.INSTALL} adds NVIDIA's compiler"
     monkeypatch.setattr(kernel_gpu, "_status", [(False, why)])
     monkeypatch.setattr(kernel_gpu, "cp", object())
     monkeypatch.setattr(score, "_told_cpu", [])

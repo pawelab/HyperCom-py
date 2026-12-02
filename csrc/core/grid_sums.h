@@ -40,12 +40,6 @@ template <bool LOCAL> HYPERCOM_NOINLINE void pull_runs(const uint16_t *bc, size_
   }
 }
 
-// A score as one correctly rounded division of its exact integer rank sum, (sum of min rank - 1) / (count x (K - 1)); exact operands
-// while count x K < 2^53 (a sum fits uint64 while the cells of a sample, cubed, stay below 2^64: 2.6 million cells)
-inline double rank_mean(uint64_t sum, uint64_t cnt, double denom){
-  return (double) sum / ((double) cnt * denom);
-}
-
 // The run stores: where the ranks of bucket d start (they overwrite the first 4 bytes per entry of the bucket's run of keys): in
 // pool6 or ext for a big grid, else in pool
 inline const char *bucket_ranks(const Team &tm, const Work &w, size_t d){

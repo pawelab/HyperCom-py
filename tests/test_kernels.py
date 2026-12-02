@@ -197,6 +197,12 @@ def test_threads_and_passes_heavy_ties(threads):
         assert all(np.array_equal(want_b[k], got_b[k], equal_nan=True) for k in want_b)
 
 
+def test_rank_mean_empty_score_bits():
+    # a score of no entries: x86's NaN on every CPU, as the core's rank_mean (arm64's 0 / 0 clears the sign)
+    got = score.rank_mean(np.array([0, 3, 0, 2]), np.array([0, 2, 5, 0]), 4.0)
+    assert [int(v) for v in got.view(np.uint64)] == [0xFFF8 << 48, 0x3FD8 << 48, 0, 0x7FF0 << 48]
+
+
 needs_gpu = pytest.mark.skipif(not kernel_gpu.gpu_status()[0], reason="no GPU")
 
 

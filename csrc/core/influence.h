@@ -18,8 +18,8 @@
 //
 // No contraction of a * b + c into one fused multiply-add: an FMA rounds once instead of twice, so F would differ in the last bits
 // between CPUs that have one (arm64) and those whose default build does not use it (x86-64). Clang honours the standard pragma; GCC
-// ignores it in C++ and contracts on arm64 (its default -ffp-contract=fast), so there F can differ in the last bits; MSVC does not
-// contract by default.
+// ignores it in C++ and contracts wherever its target has FMA (its default -ffp-contract=fast: arm64, or x86-64 with an FMA -march),
+// so there F can differ in the last bits unless built with -ffp-contract=off; MSVC does not contract by default.
 //
 // Internal linkage: include this header in one translation unit of the host (score.h and screen.h may share it).
 #ifndef HYPERCOM_INFLUENCE_H

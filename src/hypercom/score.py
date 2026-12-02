@@ -17,6 +17,8 @@ from hypercom import memory
 from hypercom import metadata as metadata_step
 from hypercom import utils
 
+X86_NAN = np.array([0xFFF8 << 48], dtype=np.uint64).view(np.float64)[0]  # a score of no entries: the core's NaN (rank_mean)
+
 
 class GridLayout:
     """The cells of a grid kernel run and their within-sample blocks
@@ -242,8 +244,9 @@ def rank_mean(rank_sum, count, denom):
     `rank_mean` returns each score as one correctly rounded division of its integer rank sum by count x (K - 1)
 
     This function takes the integer sums of (min rank - 1), the valid entries counted and K - 1, and returns sum / (count x (K - 1)):
-    both operands are exact while count x K < 2^53, so the score is the same on every computer and equal to R's (src/core/grid_sums.h).
-    No valid entry gives NaN. The GPU backend divides its sums with it.
+    both operands are exact while count x K < 2^53, so the score is the same on every computer and equal to R's (csrc/core/grid_common.h).
+    No valid entry gives NaN with x86's bits (sign set), as the core does: arm64's 0 / 0 clears the sign. The GPU backend divides its
+    sums with it.
 
     Args:
         rank_sum: An int64 array of rank sums
@@ -252,8 +255,11 @@ def rank_mean(rank_sum, count, denom):
     Returns:
         A float64 array of scores
     """
+    d = count.astype(np.float64) * denom
     with np.errstate(divide="ignore", invalid="ignore"):
-        return rank_sum.astype(np.float64) / (count.astype(np.float64) * denom)
+        out = rank_sum.astype(np.float64) / d
+    out[(rank_sum == 0) & (d == 0)] = X86_NAN
+    return out
 
 
 def core_inputs(A, B, lig, rec):

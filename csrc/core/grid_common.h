@@ -66,6 +66,20 @@ inline int bit_width(uint64_t x){
   return x ? 64 - hc::clz64(x) : 0;
 }
 
+// A score as one correctly rounded division of its exact integer rank sum, (sum of min rank - 1) / (count x (K - 1)); exact operands
+// while count x K < 2^53 (a sum fits uint64 while the cells of a sample, cubed, stay below 2^64: 2.6 million cells). A score of no
+// entries (0 / 0) is the NaN x86 makes, sign bit set: arm64's 0 / 0 clears it, so the division alone would differ there
+inline double rank_mean(uint64_t sum, uint64_t cnt, double denom){
+  const double d = (double) cnt * denom;
+  if(sum == 0 && d == 0){
+    const uint64_t nan_bits = (uint64_t) 0xFFF8 << 48;
+    double v;
+    std::memcpy(&v, &nan_bits, sizeof v);
+    return v;
+  }
+  return (double) sum / d;
+}
+
 // An entry the grids leave out: the diagonal, 0 and NaN
 inline bool skipped(size_t ii, size_t jj, double v){
   return ii == jj || v == 0 || std::isnan(v);

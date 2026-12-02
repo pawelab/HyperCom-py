@@ -103,7 +103,7 @@ inline SpdInverse spd_inverse_panel(double *C, size_t E, int threads, InterruptF
     double s = 0;
     for(size_t i = 0; i < j; ++i) s += std::fabs(C[j + i * E]);
     for(size_t i = j; i < E; ++i) s += std::fabs(C[i + j * E]);
-    if(!(s <= anorm)) anorm = s;
+    if(!(s <= anorm) && !std::isnan(anorm)) anorm = s;  // NaN stays
   }
 
   const size_t steps = (E + panel - 1) / panel;
@@ -234,7 +234,7 @@ inline SpdInverse spd_inverse_panel(double *C, size_t E, int threads, InterruptF
   for(size_t j = 0; j < E; ++j){
     double s = 0;
     for(size_t i = 0; i < E; ++i) s += std::fabs(C[i + j * E]);
-    if(!(s <= ainvnm)) ainvnm = s;
+    if(!(s <= ainvnm) && !std::isnan(ainvnm)) ainvnm = s;  // NaN stays: rcond 0
   }
   const double rcond = std::isfinite(ainvnm) && ainvnm > 0 && anorm > 0 ? (1 / ainvnm) / anorm : 0.0;
 

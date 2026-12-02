@@ -237,8 +237,8 @@ template <class Count> void sum_unit(const Layout &lay, const Layout::Unit &u, c
       ch += h;
     }
     const uint64_t cn = s - skip;
-    rlo[mem[jj]] = (double) cl / ((double) cn * denom);
-    rhi[mem[jj]] = (double) (ch - cn) / ((double) cn * denom);
+    rlo[mem[jj]] = rank_mean(cl, cn, denom);
+    rhi[mem[jj]] = rank_mean(ch - cn, cn, denom);
   }
 }
 
@@ -372,8 +372,8 @@ template <class Count> void sum_tiles(const Layout &lay, const Layout::Unit &u, 
   for(size_t c = 0; c < c1; ++c){
     const size_t jj = TL * J + c;
     const uint64_t cn = s - skip[c];
-    rlo[mem[jj]] = (double) cl[c] / ((double) cn * denom);
-    rhi[mem[jj]] = (double) (ch[c] - cn) / ((double) cn * denom);
+    rlo[mem[jj]] = rank_mean(cl[c], cn, denom);
+    rhi[mem[jj]] = rank_mean(ch[c] - cn, cn, denom);
   }
 }
 
@@ -494,8 +494,8 @@ template <class Count> void run_member(const Layout &lay, const Input &in, const
       }
       c = lay.size_of[i] - c;
       hh -= c;
-      out.slo[g * n + i] = (double) l / ((double) c * tm.denom);
-      out.shi[g * n + i] = (double) hh / ((double) c * tm.denom);
+      out.slo[g * n + i] = rank_mean(l, c, tm.denom);
+      out.shi[g * n + i] = rank_mean(hh, c, tm.denom);
     }
     if(!tm.bar.wait(failed)) return;
   }

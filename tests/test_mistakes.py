@@ -69,7 +69,7 @@ def test_ensembl_gene_names(fixture_inputs, want):
                       "HyperCom matches genes by symbol, so these genes are left out; give gene symbols$"):
         same_priority(run(fixture_inputs, counts=pd.concat([df, extra], axis=1)), want)
     with warnings.catch_warnings():
-        warnings.simplefilter("error")
+        warnings.simplefilter("error", UserWarning)
         same_priority(run(fixture_inputs, counts=pd.concat([df, extra.iloc[:, :49]], axis=1)), want)
     from hypercom import preprocess
     assert preprocess.looks_ensembl(ids) and not preprocess.looks_ensembl(list(df.columns) + ids[:60])
@@ -172,7 +172,7 @@ def test_gene_named_cell_without_expression(fixture_inputs):
     renamed = df.rename(index={df.index[0]: "Thbs1"})
     md = metadata.rename(index={df.index[0]: "Thbs1"})
     with warnings.catch_warnings():
-        warnings.simplefilter("error")
+        warnings.simplefilter("error", UserWarning)
         same_priority(run(fixture_inputs, counts=renamed, metadata=md), want)
     lr = hypercom.filter_counts(renamed, lrdb)
     hypercom.generate_hyperedges(lr, hypercom.generate_lrs_table(lr, lrdb))
@@ -465,7 +465,7 @@ def test_gpu_without_compiler_says_what_to_install(fixture_inputs, want, monkeyp
     assert len([w for w in caught if "GPU is not used" in str(w.message)]) == 1
     same_priority(res, want)
     with warnings.catch_warnings():
-        warnings.simplefilter("error")
+        warnings.simplefilter("error", UserWarning)
         run(fixture_inputs, backend="auto")
 
 

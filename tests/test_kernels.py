@@ -197,7 +197,7 @@ def test_threads_and_passes_heavy_ties(threads):
         assert all(np.array_equal(want_b[k], got_b[k], equal_nan=True) for k in want_b)
 
 
-needs_gpu = pytest.mark.skipif(not kernel_gpu.gpu_available(), reason="no GPU")
+needs_gpu = pytest.mark.skipif(not kernel_gpu.gpu_status()[0], reason="no GPU")
 
 
 @needs_gpu

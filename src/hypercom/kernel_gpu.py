@@ -24,16 +24,28 @@ on the CPU, with a message.
 """
 import os
 
-import numpy as np
+import warnings
 
-try:
-    import cupy as cp
-except ImportError:
-    cp = None
+import numpy as np
 
 from hypercom import buckets
 from hypercom import score
 from hypercom import screen_cpu
+
+
+def import_cupy():
+    """CuPy, or None when it is not installed. Without a CUDA toolkit CuPy warns at import on Windows that it found no CUDA path; the
+    pip packages of cupy-cuda12x[ctk] serve instead, and gpu_status names what is missing if they do not, so that warning is dropped"""
+    try:
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="CUDA path could not be detected")
+            import cupy
+    except ImportError:
+        return None
+    return cupy
+
+
+cp = import_cupy()
 
 MEMORY_FRACTION = 0.8
 TR = 256
@@ -153,14 +165,43 @@ def module():
     return _module
 
 
-def gpu_available():
-    """True for a CUDA GPU of compute capability 8.0 or newer (the kernels' shared memory needs 96 KB a block)"""
+INSTALL = "pip install \"cupy-cuda12x[ctk]\""
+_status: list = []
+
+
+def first_line(e):
+    """An exception's type and the first line of its text"""
+    text = str(e).strip().splitlines()
+    return type(e).__name__ + (": " + text[0] if text else "")
+
+
+def check_gpu():
+    """(True, "") when the GPU backend can run, else (False, what is missing): CuPy, a CUDA GPU of compute capability 8.0 or newer
+    (the kernels' shared memory needs 96 KB a block), and NVRTC, the CUDA compiler the kernels are built with at run time (a tiny
+    kernel compiled to check: without the CUDA toolkit or the pip packages of cupy-cuda12x[ctk], CuPy runs but cannot compile)"""
     if cp is None:
-        return False
+        return False, f"CuPy is not installed ({INSTALL})"
     try:
-        return cp.cuda.runtime.getDeviceCount() > 0 and device()["cc"] >= 80
-    except Exception:
-        return False
+        if cp.cuda.runtime.getDeviceCount() == 0:
+            return False, "CuPy finds no GPU"
+        cc = device()["cc"]
+    except Exception as e:
+        return False, f"CuPy finds no CUDA GPU or driver ({first_line(e)})"
+    if cc < 80:
+        return False, f"the GPU's compute capability is {cc // 10}.{cc % 10}; the kernels need 8.0 or newer (RTX 30 series, A100 or newer)"
+    try:
+        cp.RawKernel("extern \"C\" __global__ void hc_probe(int *x) { x[0] = 1; }", "hc_probe").compile()
+    except Exception as e:
+        return False, f"CuPy cannot compile the GPU kernels, NVRTC is missing ({first_line(e)}); {INSTALL} installs it"
+
+    return True, ""
+
+
+def gpu_status():
+    """check_gpu's answer, checked once per process"""
+    if not _status:
+        _status.append(check_gpu())
+    return _status[0]
 
 
 def memory_mode_on_card(sizes):

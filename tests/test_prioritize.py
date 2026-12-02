@@ -42,7 +42,7 @@ def test_one_weight_as_number():
     assert prioritize.check_weights(0.5) == [0.5]
 
 
-@pytest.mark.skipif(not kernel_gpu.gpu_available(), reason="needs CuPy and a CUDA GPU")
+@pytest.mark.skipif(not kernel_gpu.gpu_status()[0], reason="needs CuPy and a CUDA GPU")
 def test_gpu_equals_cpu(fixture_steps):
     s = fixture_steps
     layout = score.make_layout(s["inf_mat"], s["metadata"])

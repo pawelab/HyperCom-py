@@ -153,8 +153,8 @@ def lambda_blocks_gpu(inf_mat, layout, p=KEY_BITS):
     Returns:
         A Lambda
     """
-    import cupy as cp
     from hypercom import kernel_gpu
+    cp = kernel_gpu.cp
     memory.check_cell_pairs(layout.sizes)
     if int(np.max(layout.sizes)) > 65535:
         raise kernel_gpu.internal_error("memory mode's tiles made whole for a sample of more than 65,535 cells")

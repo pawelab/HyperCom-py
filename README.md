@@ -17,9 +17,19 @@ Python 3.10 or newer.
 | a wheel from the [Releases page](https://github.com/pawelab/HyperCom-py/releases) (Windows, Linux, macOS) | `pip install hypercom-<version>-<tag>.whl` | the wheel of your Python: `cp310` for 3.10, `cp311` for 3.11, `cp312-abi3` for 3.12 or newer (`python --version` tells) |
 | from GitHub | `pip install "hypercom @ git+https://github.com/pawelab/HyperCom-py"` | a C++17 compiler (Visual Studio Build Tools on Windows, `build-essential` on Linux, Xcode command line tools on macOS) |
 | scanpy (optional) | `pip install scanpy` | only for the plots and the 10x readers below: HyperCom itself reads an AnnData |
-| the GPU backend (optional) | `pip install cupy-cuda12x` | an NVIDIA GPU of compute capability 8.0 or newer (RTX 30 series, A100 or newer) |
+| the GPU backend (optional) | `pip install "cupy-cuda12x[ctk]"` | an NVIDIA GPU of compute capability 8.0 or newer (RTX 30 series, A100 or newer) and its driver; no CUDA toolkit |
 
 From a clone, `pip install ".[scanpy]"` or `pip install ".[gpu]"` adds the extras.
+
+About the GPU install:
+- `[ctk]` matters: it adds NVIDIA's CUDA compiler (NVRTC) as pip packages, about 2.3 GB. HyperCom builds its GPU kernels at run time,
+  so `cupy-cuda12x` alone cannot run them. A CUDA 12 toolkit installed on its own works too.
+- The NVIDIA driver must support CUDA 12: version 527.41 or newer on Windows, 525.60.13 on Linux (NVIDIA's minimums, not tested here;
+  tested with 621).
+- The first GPU run compiles the kernels (15 to 30 seconds); later runs load them from CuPy's cache.
+- On Windows, keep the Python environment in a folder whose path has only plain (ASCII) letters: the CUDA compiler fails on others.
+- `hypercom.kernel_gpu.gpu_status()` says whether the GPU can run and, if not, what is missing. `backend="auto"` then runs on the CPU
+  with one line saying why.
 
 ## Quick start
 

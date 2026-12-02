@@ -373,6 +373,7 @@ def score_hypercom(inf_mat, metadata, ligand=None, receptors=None, threads=None,
 
 
 GPU_MIN_ENTRIES = 1 << 20
+_told_cpu: list = []
 
 
 def gpu_for(backend, layout):
@@ -429,14 +430,13 @@ def choose_backend(backend):
         raise ValueError("backend must be \"auto\", \"cpu\" or \"gpu\"")
     if backend == "cpu":
         return "cpu"
-    try:
-        from hypercom import kernel_gpu
-        available = kernel_gpu.gpu_available()
-    except ImportError:
-        available = False
+    from hypercom import kernel_gpu
+    available, why = kernel_gpu.gpu_status()
     if backend == "gpu" and not available:
-        raise RuntimeError("backend=\"gpu\" needs CuPy and a CUDA GPU of compute capability 8.0 or newer (pip install \"hypercom[gpu]\"); "
-                           "without them use backend=\"auto\" or \"cpu\"")
+        raise RuntimeError(f"backend=\"gpu\" cannot run: {why}. Or use backend=\"cpu\" (same results)")
+    if backend == "auto" and not available and kernel_gpu.cp is not None and not _told_cpu:
+        _told_cpu.append(True)
+        utils.warn(f"the GPU is not used: {why}. Running on the CPU (same results; backend=\"cpu\" hides this line)")
 
     if backend == "gpu":
         return "gpu"

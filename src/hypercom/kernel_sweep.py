@@ -15,15 +15,12 @@ row and column: the same integer sums as the other kernels at any number of pass
 """
 import numpy as np
 
-try:
-    import cupy as cp
-except ImportError:
-    cp = None
-
 from hypercom import buckets
 from hypercom import kernel_gpu
 from hypercom import memory_mode
 from hypercom import screen_cpu
+
+cp = kernel_gpu.cp
 
 STR = 128
 STC = 32

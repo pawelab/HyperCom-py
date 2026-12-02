@@ -17,7 +17,9 @@ First version of the Python port of the R package HyperCom (follows R HyperCom 0
   priorities), memory mode when exact scoring does not fit `memory_gb`, `resume` from `<outdir>/6.priority/cache`, cells and genes
   outside the largest connected part of the hypergraph left out with a warning.
 * **GPU backend** (optional, CuPy, NVIDIA compute capability 8.0 or newer): the same results as the CPU; `backend="auto"` uses it for
-  big data.
+  big data. Installed with `pip install "cupy-cuda12x[ctk]"` (CuPy and NVIDIA's CUDA compiler as pip packages, no CUDA toolkit).
+  Whether the GPU can run is checked once by compiling a small kernel; `backend="gpu"` stops naming what is missing, `"auto"` then
+  runs on the CPU with one line.
 * **Input checks before any file is written**, each saying what to do: transposed counts, scaled (negative) counts, a database of
   another species, duplicate cell or metadata row names, cells named like genes, text columns in a counts table, missing sample or
   group labels, samples of one cell, a SpatialData or a file path given for the data, and every argument (`seed`, `threads`, `layer`,

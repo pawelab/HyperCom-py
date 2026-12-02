@@ -138,21 +138,31 @@ def solve_lu(A, rs, r):
     return r * F
 
 
-def solve_chol(A, rs, r):
+def solve_chol(A, rs, r, threads=1, core=False):
+    """F = r D^-1/2 S^-1 D^1/2 with S = I - (1 - r) D^-1/2 A D^-1/2, in R's arithmetic; S^-1 by scipy's LAPACK, or by the core's
+    inverse (core=True: woodbury's dense matrix on small data, R's to the bit)"""
     s = 1 / np.sqrt(rs)
-    S = -(1 - r) * (A * s[:, None] * s[None, :])
+    S = -(1 - r) * (A * s[None, :] * s[:, None])  # entry (i, j), i > j: R's ((A_ij s_j) s_i) (1 - r) of its upper triangle
     S[np.diag_indices_from(S)] += 1
-    anorm = np.abs(S).sum(axis=0).max()
-    try:
-        c, lower = scipy.linalg.cho_factor(S, check_finite=False)
-    except np.linalg.LinAlgError:
-        raise ValueError("the influence matrix cannot be computed by method \"chol\": its system is not positive definite; use "
-                         "method=\"lu\" (inf_mat_method=\"lu\" in run())") from None
-    rcond, info = scipy.linalg.lapack.dpocon(c, anorm, uplo="L" if lower else "U")
-    check_rcond(rcond)
-    Sinv = scipy.linalg.cho_solve((c, lower), np.eye(len(rs)), check_finite=False)
+    if core:
+        Sinv = np.asfortranarray(S)
+        positive_definite, column, rcond = _core.spd_inverse(Sinv, threads)
+        if not positive_definite:
+            raise ValueError("the influence matrix cannot be computed by method \"woodbury\": its system is not positive definite; use "
+                             "method=\"lu\" (inf_mat_method=\"lu\" in run())")
+        check_rcond(rcond)
+    else:
+        anorm = np.abs(S).sum(axis=0).max()
+        try:
+            c, lower = scipy.linalg.cho_factor(S, check_finite=False)
+        except np.linalg.LinAlgError:
+            raise ValueError("the influence matrix cannot be computed by method \"chol\": its system is not positive definite; use "
+                             "method=\"lu\" (inf_mat_method=\"lu\" in run())") from None
+        rcond, info = scipy.linalg.lapack.dpocon(c, anorm, uplo="L" if lower else "U")
+        check_rcond(rcond)
+        Sinv = scipy.linalg.cho_solve((c, lower), np.eye(len(rs)), check_finite=False)
 
-    return (r * s)[:, None] * Sinv / s[None, :]
+    return (Sinv * (r * s)[:, None]) * (1 / s)[None, :]
 
 
 def influence_factors(adj, rs, r, threads=1):
@@ -263,8 +273,10 @@ def influence_of(adj, r, method, threads):
         inf_mat = influence_factors(adj, rs, r, utils.get_threads(threads))
     elif method == "lu":
         inf_mat = DenseInfluence(solve_lu(adj.to_dense(), rs, r), adj.nodes)
-    else:
+    elif method == "chol":
         inf_mat = DenseInfluence(solve_chol(adj.to_dense(), rs, r), adj.nodes)
+    else:
+        inf_mat = DenseInfluence(solve_chol(adj.to_dense(), rs, r, utils.get_threads(threads), core=True), adj.nodes)
 
     return inf_mat
 

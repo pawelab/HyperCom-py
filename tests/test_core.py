@@ -119,7 +119,8 @@ def test_vendored_core():
 
 def test_vendored_gpu():
     """src/hypercom/cuda (the GPU kernels and keys.h, package data) matches its CORE_REF and keys.h is csrc/core's: the CPU and GPU
-    kernels share one copy of the key code"""
+    kernels share one copy of the key code. The files are ASCII: CuPy writes the kernel source in the locale's code page (cp1252 on
+    Windows), so a Greek letter in a comment stops every GPU run"""
     cuda = ROOT / "src" / "hypercom" / "cuda"
     files = {}
     for line in (cuda / "CORE_REF").read_text().splitlines():
@@ -130,4 +131,5 @@ def test_vendored_gpu():
     assert present == set(files)
     for name, md5 in files.items():
         assert hashlib.md5((cuda / name).read_bytes()).hexdigest() == md5, name + " differs from CORE_REF: re-run tools/vendor.py --gpu"
+        assert (cuda / name).read_bytes().isascii(), name + " has a non-ASCII character"
     assert (cuda / "hypercom" / "keys.h").read_bytes() == (ROOT / "csrc" / "core" / "keys.h").read_bytes()

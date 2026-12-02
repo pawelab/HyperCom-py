@@ -1,10 +1,10 @@
 // gpu/grid.cuh: the GPU's grid kernels (CUDA, compiled at run time by NVRTC in the Python port; R never compiles it): order-preserving
 // keys of the grid entries (keys.h, shared with the CPU kernels), screening bounds and exact / memory-mode rank sums by bucket ranking,
 // with the global-sort path for grids of 2^32 entries or more. The same integer sums as the CPU kernels, bit for bit. The host passes
-// device arrays in the layout's order: the within-sample blocks of F column-major (exact) or Λ's tiles with each block's byte offset
-// (memory mode), each cell's values to the grid's ligand (a) and from its receptor (b) or the per-cell key parts (c1, c2, sign), the
-// blocks' sizes / starts / offsets with the tiles of TR x TC entries to visit, and R's bucket table; finish_scores and finish_bounds
-// turn the integer sums into scores and bounds.
+// device arrays in the layout's order: the within-sample blocks of F column-major (exact) or the tiles of Lambda (memory mode's -ln F
+// keys) with each block's byte offset (memory mode), each cell's values to the grid's ligand (a) and from its receptor (b) or the
+// per-cell key parts (c1, c2, sign), the blocks' sizes / starts / offsets with the tiles of TR x TC entries to visit, and R's bucket
+// table; finish_scores and finish_bounds turn the integer sums into scores and bounds.
 #include "hypercom/gpu/common.cuh"
 #define TR 256
 #define TC 32

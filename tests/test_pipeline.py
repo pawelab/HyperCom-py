@@ -259,6 +259,26 @@ def test_cache_mismatch_moved_aside(fixture_inputs, fixture_steps, tmp_path, mon
     monkeypatch.setattr(screen, "screen_grids", real)
     counts, metadata, lrdb = fixture_inputs
     other = hypercom.generate_metadata(s["inf_mat"], metadata, sample="sample", outfile=None)
-    with pytest.warns(UserWarning, match="made from other inputs"):
+    with pytest.warns(UserWarning, match=r"was made from other inputs \(other samples or groups of the cells \(metadata\)\), and is not used"):
         hypercom.prioritize_lr(s["lrs"], s["adj"], s["inf_mat"], other, **kwargs)
     assert os.path.exists(tmp_path / "p" / "cache.old")
+
+
+def test_cache_mismatch_names_what_changed(fixture_steps):
+    """The cache warning says what differs, in run's argument names, as R's cache_mismatch"""
+    from hypercom import cache
+    s = fixture_steps
+    fp = cache.cache_fingerprint(s["adj"], s["inf_mat"], s["metadata"])
+    old = {**fp, "token": np.str_("1-1")}
+    cases = [({"kernel": np.str_("memory")}, "was made with the exact kernels but this run uses memory mode (it follows memory_gb and the "
+                                            "computer's memory),"),
+             ({"version": np.str_("0.0.0")}, "was made from other inputs (another version of HyperCom),"),
+             ({"nodes": fp["nodes"][::-1]}, "was made from other inputs (other cells or genes in the hypergraph (counts or lrdb)),"),
+             ({"inf_mat": fp["inf_mat"] * 2}, "was made from other inputs (another influence matrix (r or inf_mat_method)),"),
+             ({"version": np.str_("0.0.0"), "kernel": np.str_("memory"), "group": fp["sample"]},
+              "was made from other inputs (another version of HyperCom; other samples or groups of the cells (metadata); other scoring "
+              "(the exact kernels then, memory mode now)),")]
+    for change, words in cases:
+        assert cache.cache_mismatch(old, {**fp, **change}) == words
+    assert cache.cache_mismatch(None, fp) == "is damaged or was made by another version of HyperCom,"
+    assert cache.cache_mismatch({**old, "format": np.int64(0)}, fp) == "is damaged or was made by another version of HyperCom,"

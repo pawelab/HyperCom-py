@@ -45,15 +45,17 @@ class HyperComResult:
         return score.score_hypercom(self.inf_mat, self.metadata, ligand, receptors, **kwargs)
 
 
-def check_run_cells(X, cells, metadata, sample, group, memory_gb, inf_mat_method, interactions):
-    """Stop before any file is written when expressing cells have a missing or "gene" sample or group, or when scoring cannot fit"""
+def check_run_cells(X, cells, metadata, sample, group, memory_gb, inf_mat_method, interactions, prioritize=True):
+    """Stop before any file is written when expressing cells have a missing or "gene" sample or group, or when scoring cannot fit (only
+    when the pairs are ranked, as R)"""
     expressing = cells[np.asarray((X > 0).sum(axis=1)).ravel() > 0]
     rows = metadata.loc[expressing]
     sample_vals = metadata_step.label_values(rows, sample, "all")
     group_vals = metadata_step.label_values(rows, group, "none")
     metadata_step.check_labels(sample_vals, group_vals)
-    factored = inf_mat_method == "woodbury" and interactions < len(expressing)
-    memory.kernel_type(memory.cell_pairs(pd.Series(sample_vals).value_counts().to_numpy()), memory_gb, factored)
+    if prioritize:
+        factored = inf_mat_method == "woodbury" and interactions < len(expressing)
+        memory.kernel_type(memory.cell_pairs(pd.Series(sample_vals).value_counts().to_numpy()), memory_gb, factored, "inf_mat_method")
 
 
 def check_graph_samples(graph_cells, metadata, sample):
@@ -101,9 +103,10 @@ def run(lrdb: pd.DataFrame, counts, metadata: pd.DataFrame | None = None, *, sam
     `res.score("Thbs1", "Sdc4")`. Ranking the pairs (prioritize_lr) takes most of the time; prioritize=False skips it.
 
     The input is checked first. Before the first file is written, the run stops when a cell that expresses a ligand or receptor gene
-    has a missing sample or group (or one named "gene"), when the scoring cannot fit in memory (see memory_gb), and when a sample has
-    fewer than 2 cells in the hypergraph (cells that express a ligand or receptor gene and are connected to the rest); it also stops
-    when no interaction of lrdb has all its genes expressed (e.g. lrdb of another species, or gene names that are not symbols).
+    has a missing sample or group (or one named "gene"), when the scoring cannot fit in memory (see memory_gb; not with
+    prioritize=False), and when a sample has fewer than 2 cells in the hypergraph (cells that express a ligand or receptor gene and are
+    connected to the rest); it also stops when no interaction of lrdb has all its genes expressed (e.g. lrdb of another species, or gene
+    names that are not symbols).
     Missing (NaN) counts are treated as 0, with a warning. Cells of counts that are not row names of metadata are left out, with a
     warning, and so are cells and genes not connected to the rest of the hypergraph. Time and memory grow with the square of the
     number of cells per sample. A run stopped while pairs are scored continues from the cache in `<outdir>/6.priority/cache` when the
@@ -175,7 +178,7 @@ def run(lrdb: pd.DataFrame, counts, metadata: pd.DataFrame | None = None, *, sam
     if len(lrs) == 0:
         raise ValueError(preprocess.no_interaction(cc_counts.shape[1], ensembl))
     cc_cells = np.asarray(cc_counts.obs_names, dtype=str)
-    check_run_cells(cc_counts.X, cc_cells, metadata, sample, group, memory_gb, inf_mat_method, preprocess.interaction_edges(lrs))
+    check_run_cells(cc_counts.X, cc_cells, metadata, sample, group, memory_gb, inf_mat_method, preprocess.interaction_edges(lrs), prioritize)
     if verbose:
         print(f"{cc_counts.shape[1]} ligand and receptor genes expressed; {len(lrs)} interactions of lrdb have all their genes expressed")
     hyperedges = hypergraph.hyperedge_table(cc_counts, lrs)

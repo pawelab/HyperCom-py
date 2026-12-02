@@ -103,30 +103,52 @@ def cache_fingerprint(adj, inf_mat, metadata, kernel_type="exact"):
             "adj": np.asarray(adj.block(probe, probe), dtype=np.float64), "inf_mat": np.asarray(inf_mat.block(probe, probe), dtype=np.float64)}
 
 
+def same_value(a, b):
+    """Whether two fingerprint entries are equal: the same shape, kind of values and values"""
+    a = np.asarray(a)
+    b = np.asarray(b)
+
+    return a.shape == b.shape and a.dtype.kind == b.dtype.kind and np.array_equal(a, b)
+
+
 def same_fingerprint(old, new):
     if old is None or set(old) - {"token"} != set(new) - {"token"}:
         return False
-    for k in new:
-        if k in ("token", "inf_mat"):
-            continue
-        a = np.asarray(old[k])
-        b = np.asarray(new[k])
-        if a.shape != b.shape or a.dtype.kind != b.dtype.kind or not np.array_equal(a, b):
-            return False
+    if not all(same_value(old[k], new[k]) for k in new if k not in ("token", "inf_mat")):
+        return False
     tolerance = 1e-10 if str(new["kind"]) == "Influence" else 0
 
     return old["inf_mat"].shape == new["inf_mat"].shape and np.allclose(old["inf_mat"], new["inf_mat"], rtol=tolerance, atol=0)
 
 
 def cache_mismatch(old, new):
+    """Say why a cache does not fit a run, for its warning, as R's cache_mismatch: made with the other kernels (exact or memory mode,
+    which follows memory_gb and the computer's memory) when that is the only difference, else what differs in the words of run's
+    arguments (the version of HyperCom; the cells or genes of the hypergraph; the samples or groups of the cells; the influence matrix;
+    the kind of scoring). A fingerprint that is missing, unreadable or of another layout is damaged."""
     def words(kernel_type):
         return "the exact kernels" if kernel_type == "exact" else "memory mode"
-    if old is not None and "kernel" in old and (str(old["kernel"]) == "exact") != (str(new["kernel"]) == "exact"):
-        if same_fingerprint({**old, "kernel": new["kernel"]}, new):
-            return (f"was made with {words(str(old['kernel']))} but this run uses {words(str(new['kernel']))} (it follows memory_gb "
-                    "and the computer's memory),")
 
-    return "was made from other inputs, or is damaged,"
+    def differ(*fields):
+        return not all(same_value(old[f], new[f]) for f in fields)
+
+    if old is None or set(old) - {"token"} != set(new) - {"token"} or differ("format"):
+        return "is damaged or was made by another version of HyperCom,"
+    if (str(old["kernel"]) == "exact") != (str(new["kernel"]) == "exact") and same_fingerprint({**old, "kernel": new["kernel"]}, new):
+        return (f"was made with {words(str(old['kernel']))} but this run uses {words(str(new['kernel']))} (it follows memory_gb "
+                "and the computer's memory),")
+
+    graph = differ("nodes", "adj")
+    influence = differ("kind") or not same_fingerprint(old, {**old, "inf_mat": new["inf_mat"]})
+    what = ((["another version of HyperCom"] if differ("version") else [])
+            + (["other cells or genes in the hypergraph (counts or lrdb)"] if graph else [])
+            + (["other samples or groups of the cells (metadata)"] if not graph and differ("cell", "sample", "group") else [])
+            + (["another influence matrix (r or inf_mat_method)"] if not graph and influence else [])
+            + ([f"other scoring ({words(str(old['kernel']))} then, {words(str(new['kernel']))} now)"] if differ("kernel") else []))
+    if len(what) == 0:
+        return "was made from other inputs, or is damaged,"
+
+    return "was made from other inputs (" + "; ".join(what) + "),"
 
 
 def open_cache(folder, adj, inf_mat, metadata, kernel_type="exact"):

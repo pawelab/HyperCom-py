@@ -4,6 +4,7 @@ As the R package's R/kernel.R: exact scoring needs about EXACT_BYTES (18) bytes 
 bucket id 2, the key slot 6, plus buffers), memory mode (log-domain keys in tiles, 3 passes) about 5.25 bytes; each estimate is raised
 by 10% and 1 GiB for the rest of the run. The constants shared with R come from the core (CORE, _core.kernel_constants()).
 """
+import math
 import os
 
 import numpy as np
@@ -138,22 +139,34 @@ def kernel_memory(K):
 
 
 def format_gb(nbytes, digits=3):
+    """Bytes as gigabytes, printed as R's format_gb prints them: rounded to digits significant digits, shown with at most 7"""
     v = float(f"{nbytes / 1e9:.{digits}g}")
+    v = float(f"{v:.7g}")
     text = f"{int(v):,}" if v == int(v) and abs(v) >= 1 else f"{v:,}"
 
     return text + " GB"
 
 
-def kernel_type(K, memory_gb=None, factored=True):
+def exact_hint(nbytes):
+    """The end of a message that asks for the memory of the exact kernels, with the memory_gb value to give (as R's exact_hint)"""
+    gb = math.ceil(nbytes / 1e8) / 10
+
+    return f"give the exact kernels the {format_gb(nbytes)} they need, e.g. memory_gb={int(gb) if gb == int(gb) else gb}"
+
+
+def kernel_type(K, memory_gb=None, factored=True, method_arg=None):
     """Choose the kind of grid kernel that fits in memory
 
     `kernel_type` returns "exact" when the exact kernels fit in memory, else "memory" (memory mode, a factored influence matrix only)
-    when it fits, else stops with the estimates and what to do
+    when it fits, else stops with the estimates and what to do, as R's kernel_type: the numbers get more digits (up to 8) while the
+    smallest estimate and the budget would print alike; an unfactored matrix's message names how to get one (method_arg of the caller,
+    else generate_inf_mat's method)
 
     Args:
         K: A number of within-sample cell pairs
         memory_gb: A number of gigabytes, inf for no limit, or None for the computer's memory
         factored: A boolean of whether the influence matrix is factored (method "woodbury")
+        method_arg: A string naming the influence method argument of the caller ("inf_mat_method" in run), or None
     Returns:
         A string, "exact" or "memory"
     """
@@ -165,12 +178,14 @@ def kernel_type(K, memory_gb=None, factored=True):
         return "memory"
 
     least = need["memory"] if factored else need["exact"]
-    available = (f" but {format_gb(budget)} is available" if format_gb(least) != format_gb(budget)
-                 else ", slightly more than is available")
-    raise MemoryError(f"scoring needs about {format_gb(need['exact'])} of memory"
-                      + (f" ({format_gb(need['memory'])} in memory mode)" if factored else "")
-                      + available
-                      + (": memory mode needs an influence matrix factored by method \"woodbury\" (data with no more cells than "
+    digits = 3
+    while digits < 8 and format_gb(least, digits) == format_gb(budget, digits):
+        digits += 1
+    method = "generate_inf_mat(method=\"woodbury\")" if method_arg is None else f"{method_arg}=\"woodbury\""
+    raise MemoryError(f"scoring needs about {format_gb(need['exact'], digits)} of memory"
+                      + (f" ({format_gb(need['memory'], digits)} in memory mode)" if factored else "")
+                      + f" but {format_gb(budget, digits)} is available"
+                      + (f": memory mode needs an influence matrix kept as its factors, made by {method} (data with no more cells than "
                          "interactions of two or more genes get a full matrix)" if not factored else "")
                       + ("; give more with the memory_gb argument (most of the estimate is a fixed base of about "
                          f"{format_gb(BASE_BYTES)} for the rest of the run, which does not depend on the cells)" if least < 2 * BASE_BYTES

@@ -269,15 +269,26 @@ def test_warnings_point_at_the_call(fixture_inputs):
 
 
 def test_memory_message_numbers_differ():
+    """As R: the numbers get more digits while the estimate and the budget would print alike"""
     from hypercom import memory
     K = 1e8
-    for memory_gb, words in [(0.5, " but 0.5 GB is available"), (memory.kernel_memory(K)["memory"] / 1e9 * (1 - 1e-9), "slightly more than is available")]:
+    need = memory.kernel_memory(K)["memory"]
+    for memory_gb, words in [(0.5, " but 0.5 GB is available"), (need / 1e9 * (1 - 1e-5), f" but {need / 1e9 * (1 - 1e-5):.6g} GB is available")]:
         with pytest.raises(MemoryError) as err:
             memory.kernel_type(K, memory_gb)
         text = str(err.value)
         assert words in text and "give more with the memory_gb argument" in text
         numbers = re.findall(r"([0-9.,]+) GB", text)
         assert len(set(numbers)) == len(numbers)
+
+
+def test_memory_checked_only_when_ranking(fixture_inputs):
+    """As R: prioritize=False skips the memory check of the pair scoring; a full influence matrix's stop names inf_mat_method"""
+    run(fixture_inputs, memory_gb=0.001, prioritize=False)
+    with pytest.raises(MemoryError, match=r"but 0\.001 GB is available"):
+        run(fixture_inputs, memory_gb=0.001)
+    with pytest.raises(MemoryError, match=r"memory mode needs an influence matrix kept as its factors, made by inf_mat_method=\"woodbury\""):
+        run(fixture_inputs, memory_gb=0.001, inf_mat_method="lu")
 
 
 def test_readme_quick_start(tmp_path, monkeypatch):

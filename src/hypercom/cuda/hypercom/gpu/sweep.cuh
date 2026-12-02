@@ -291,8 +291,9 @@ __device__ __forceinline__ u64 redux40(u64 x){
 // Memory-mode screening, one grid per CTA: a launch covers regions [reg0, reg0 + nreg) of a chunk (a slice that stays in the L2
 // cache), CTA b works for grid b / k on every k-th group of lanes regions, so the batch's grids read the slice from the cache; the
 // counts go to a shared-memory histogram added to cnt once per CTA (the higher buckets to cnt directly). Values are read from the
-// chunk's words directly. screen_count32_l (4 lanes, 32-bit counters, the first SMEM_B32 buckets) counts a batch again when
-// screen_count_l's 16-bit counters lost a count.
+// chunk's words directly. screen_count32_l (4 lanes, 32-bit counters, the first SMEM_B32 buckets) is the host's second count of a
+// batch whose grid totals do not match their valid entries; screen_count_l's 16-bit counters lose no count (hist16_add), so only a
+// bucket's 32-bit count in cnt wrapping (2^32 or more entries in one bucket) gets there, and then the 64-bit sweep_count settles it.
 #define WIDE_LANES 4
 #define WIDE_THREADS (WIDE_LANES * STR)
 #ifndef SMEM_B32
@@ -338,8 +339,9 @@ extern "C" __global__ void __launch_bounds__(WIDE_THREADS) screen_count32_l(CHUN
   }
 }
 
-// screen_count_l: 1024 threads (8 regions at once) and 16-bit counters in pairs (the first SMEM_B buckets): a counter that passes
-// 65535 can change the grid's total, which the caller checks (and counts that batch again)
+// screen_count_l: 1024 threads (8 regions at once) and 16-bit counters in pairs (the first SMEM_B buckets), exact through hist16_add:
+// a counter that wraps moves 65536 to the bucket's count in cnt. The caller still checks each grid's total against its valid entries
+// (a bucket's 32-bit count in cnt wraps at 2^32 entries).
 #define LANES 8
 #ifndef SMEM_B
 #define SMEM_B 49152

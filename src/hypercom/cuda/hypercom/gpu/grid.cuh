@@ -1,7 +1,10 @@
 // gpu/grid.cuh: the GPU's grid kernels (CUDA, compiled at run time by NVRTC in the Python port; R never compiles it): order-preserving
 // keys of the grid entries (keys.h, shared with the CPU kernels), screening bounds and exact / memory-mode rank sums by bucket ranking,
-// with the global-sort path for grids of 2^32 entries or more. The same integer sums as the CPU kernels: hypercom-py's tests compare
-// them bit for bit. Launch geometry and the Python side: hypercom-py's kernel_gpu.py.
+// with the global-sort path for grids of 2^32 entries or more. The same integer sums as the CPU kernels, bit for bit. The host passes
+// device arrays in the layout's order: the within-sample blocks of F column-major (exact) or Λ's tiles with each block's byte offset
+// (memory mode), each cell's values to the grid's ligand (a) and from its receptor (b) or the per-cell key parts (c1, c2, sign), the
+// blocks' sizes / starts / offsets with the tiles of TR x TC entries to visit, and R's bucket table; finish_scores and finish_bounds
+// turn the integer sums into scores and bounds.
 #include "hypercom/gpu/common.cuh"
 #define TR 256
 #define TC 32
@@ -637,8 +640,8 @@ extern "C" __global__ void __launch_bounds__(256) fill_blocks(const int *cell, i
   fill_tile(cell, s, 0, s, (i64) blockIdx.y * 32, (i64) blockIdx.x * 32, nptr, nedge, ny, Zen, N, rs, delta, r, rc, out);
 }
 
-// The bounds of many grids from their integer sums, divided as the CPU divides them (hypercom-py screen_cpu.write_bounds: count x (K - 1)
-// as a double product, then one IEEE division), cell by cell in the given order: out[q][o G + k] for bound q (sender lo, sender hi,
+// The bounds of many grids from their integer sums, divided as the CPU kernels divide them (screen.h: count x (K - 1) as a double
+// product, then one IEEE division), cell by cell in the given order: out[q][o G + k] for bound q (sender lo, sender hi,
 // receiver lo, receiver hi) of the cell order[o] in grid k. Sums below 2^53, so their doubles are exact.
 extern "C" __global__ void finish_bounds(const u64 *rows, const u64 *col3, const u64 *K, const i64 *sizes, const i64 *row_sample,
                                          const i64 *order, i64 G, i64 n, double *out){

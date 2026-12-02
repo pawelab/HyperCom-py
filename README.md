@@ -16,7 +16,7 @@ Python 3.10 or newer.
 |---|---|---|
 | a wheel from the [Releases page](https://github.com/pawelab/HyperCom-py/releases) (Windows, Linux, macOS) | `pip install hypercom-<version>-<tag>.whl` | the wheel of your Python: `cp310` for 3.10, `cp311` for 3.11, `cp312-abi3` for 3.12 or newer (`python --version` tells) |
 | from GitHub | `pip install "hypercom @ git+https://github.com/pawelab/HyperCom-py"` | a C++17 compiler (Visual Studio Build Tools on Windows, `build-essential` on Linux, Xcode command line tools on macOS) |
-| plots in the examples | `pip install scanpy` | |
+| scanpy (optional) | `pip install scanpy` | only for the plots and the 10x readers below: HyperCom itself reads an AnnData |
 | the GPU backend (optional) | `pip install cupy-cuda12x` | an NVIDIA GPU of compute capability 8.0 or newer (RTX 30 series, A100 or newer) |
 
 From a clone, `pip install ".[scanpy]"` or `pip install ".[gpu]"` adds the extras.
@@ -31,7 +31,7 @@ import hypercom
 adata = hypercom.load_example()                      # an AnnData: log-normalized counts, metadata in adata.obs
 lrdb = hypercom.load_lrdb("mouse")                   # CellChat ligand-receptor pairs; "human" for human data
 
-res = hypercom.run_scanpy(adata, lrdb, sample="sample", group="condition", significance=True, seed=1)
+res = hypercom.run_anndata(adata, lrdb, sample="sample", group="condition", significance=True, seed=1)
 
 print(res.priority[1].head())                        # pairs ranked by priority, with p and p_adj
 scores = res.score("Thbs1", "Sdc4")                  # every cell as sender and receiver of one pair
@@ -46,14 +46,32 @@ import scanpy as sc
 sc.pl.umap(adata, color="thbs1_sdc4_hypercom", cmap="coolwarm", vcenter=0)   # senders < 0 < receivers
 ```
 
-Your own data: an AnnData with cells as rows (`adata.obs_names` = cell names, `adata.var_names` = gene symbols). A full walk-through
-is in [docs/tutorial.md](docs/tutorial.md).
+A full walk-through, with outputs, is the notebook [docs/tutorial.ipynb](docs/tutorial.ipynb).
+
+## Your data
+
+HyperCom takes an AnnData: cells as rows, `adata.obs_names` = cell names, `adata.var_names` = gene symbols, sample and group columns
+in `adata.obs`. One line gets it from the usual formats (`import anndata`, `import scanpy as sc`):
+
+| your data | in Python |
+|---|---|
+| 10x Cell Ranger folder (`matrix.mtx.gz`, `features.tsv.gz`, `barcodes.tsv.gz`) | `adata = sc.read_10x_mtx(folder)` |
+| 10x `.h5` file | `adata = sc.read_10x_h5(file)` |
+| `.h5ad` file | `adata = anndata.read_h5ad(file)` |
+| SpatialData (Xenium, CosMx, MERFISH, Visium through spatialdata-io) | `hypercom.run_anndata(sdata.tables["table"], lrdb, ...)` |
+| Seurat or SingleCellExperiment in R | in R: `zellkonverter::writeH5AD(Seurat::as.SingleCellExperiment(obj), "obj.h5ad")` (Bioconductor; drop the `as.SingleCellExperiment` for an SCE), then `anndata.read_h5ad` |
+| a counts table, cells as rows | `counts = pandas.read_csv(file, index_col=0)`, then `hypercom.run(lrdb, counts, metadata)` |
+
+- **Several samples** read one by one: `adata = anndata.concat({"s1": a1, "s2": a2}, label="sample", index_unique="-")` adds the
+  `sample` column and keeps cell names unique.
+- **Imaging panels** (Xenium, CosMx, MERFISH; a few hundred genes): many ligand-receptor pairs drop out because their genes are not
+  measured. `run_anndata` prints how many interactions of `lrdb` have all their genes expressed. Not tested here on such a panel.
 
 ## Inputs
 
 | input | what it must be |
 |---|---|
-| counts | raw or log-normalized, **not scaled** (no negative values): HyperCom only uses whether a gene is above 0 in a cell (missing values count as 0, with a warning). `run_scanpy` reads `layer=` if given, else `adata.raw` when X is scaled or holds only highly variable genes (it says so), else X |
+| counts | raw or log-normalized, **not scaled** (no negative values): HyperCom only uses whether a gene is above 0 in a cell (missing values count as 0, with a warning). `run_anndata` reads `layer=` if given, else `adata.raw` when X is scaled or holds only highly variable genes (it says so), else X |
 | gene names | symbols of the species of `lrdb`, in its case (`Tgfb1` for mouse, `TGFB1` for human), not Ensembl IDs |
 | cell names | unique (when merging samples, prefix barcodes with the sample) and different from gene names |
 | `sample` | column of `adata.obs`; cells are compared only within their sample, so each sample needs 2 or more cells that express a ligand or receptor gene. Leave it out for one sample |
@@ -93,14 +111,14 @@ the same sample, plus about 1.1 GB.
 | `res.lrs` | `1.lrs.csv` | interactions whose genes are all expressed |
 | | `0.counts.h5ad`, `2.hyperedges.csv` | counts of the ligand and receptor genes; hyperedges |
 
-`run_scanpy` also stores the tables in `adata.uns["hypercom"]` (`adata.write_h5ad()` keeps them), keyed by the weight as text:
+`run_anndata` also stores the tables in `adata.uns["hypercom"]` (`adata.write_h5ad()` keeps them), keyed by the weight as text:
 `adata.uns["hypercom"]["priority"]["1"]`.
 
 ## Coming from R
 
 | R | Python |
 |---|---|
-| `HyperCom()`, `HyperCom_seurat()`, `HyperCom_sce()` | `hypercom.run()`, `hypercom.run_scanpy()` |
+| `HyperCom()`, `HyperCom_seurat()`, `HyperCom_sce()` | `hypercom.run()`, `hypercom.run_anndata()` |
 | `res$priority[["1"]]`, `res$infMat` | `res.priority[1]`, `res.inf_mat` |
 | `score_hypercom(res$infMat, res$metadata, ...)` | `res.score(...)` or `hypercom.score_hypercom(res.inf_mat, res.metadata, ...)` |
 | `generate_infMat()`, `infmat.method` | `generate_inf_mat()`, `inf_mat_method` |

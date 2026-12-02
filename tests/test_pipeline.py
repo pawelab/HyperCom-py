@@ -1,5 +1,5 @@
 """The whole pipeline and its checks: run() against R 0.3.2's cases (no sample, no metadata, kept columns, a disconnected part,
-lrdb checks), outputs and files, run_scanpy(), and stopping a run and resuming it"""
+lrdb checks), outputs and files, run_anndata(), and stopping a run and resuming it"""
 import os
 import warnings
 
@@ -192,20 +192,20 @@ def test_missing_sample_stops_before_files(fixture_inputs, tmp_path):
     assert not os.path.exists(tmp_path / "m")
 
 
-def test_run_scanpy(fixture_inputs, tmp_path):
+def test_run_anndata(fixture_inputs, tmp_path):
     counts, metadata, lrdb = fixture_inputs
     want = run(fixture_inputs, metadata, sample="sample", group="condition").priority[1]
     adata = anndata.AnnData(X=counts.X.copy(), obs=metadata.copy(), var=counts.var.copy())
     adata.layers["counts"] = counts.X.copy()
     adata.raw = adata.copy()
     adata.X = scipy.sparse.csr_matrix(adata.X.toarray() - 0.5)
-    res = hypercom.run_scanpy(adata, lrdb, sample="sample", group="condition", outdir=None, threads=2, verbose=False, backend="cpu")
+    res = hypercom.run_anndata(adata, lrdb, sample="sample", group="condition", outdir=None, threads=2, verbose=False, backend="cpu")
     pd.testing.assert_frame_equal(res.priority[1], want)
     pd.testing.assert_frame_equal(adata.uns["hypercom"]["priority"]["1"].astype(want.dtypes.to_dict()), want)
     adata.write_h5ad(tmp_path / "a.h5ad")
     back = anndata.read_h5ad(tmp_path / "a.h5ad").uns["hypercom"]["priority"]["1"]
     pd.testing.assert_frame_equal(back.astype(want.dtypes.to_dict()), want)
-    res = hypercom.run_scanpy(adata, lrdb, sample="sample", group="condition", layer="counts", outdir=None, threads=2, verbose=False,
+    res = hypercom.run_anndata(adata, lrdb, sample="sample", group="condition", layer="counts", outdir=None, threads=2, verbose=False,
                               backend="cpu", key_added=None)
     pd.testing.assert_frame_equal(res.priority[1], want)
     scores = res.score("Thbs1", "Sdc4", threads=2, backend="cpu")

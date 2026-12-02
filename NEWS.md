@@ -3,11 +3,11 @@
 First version of the Python port of the R package HyperCom (follows R HyperCom 0.3.2).
 
 * **API.** `hypercom.run()` runs the whole pipeline on counts (AnnData or a DataFrame, cells as rows) and cell metadata;
-  `hypercom.run_scanpy()` runs it on a scanpy AnnData (counts from a layer, `adata.raw` or X; results also in `adata.uns`);
-  `add_scores()` puts cell scores into `adata.obs`. `run()` returns a `HyperComResult` (`res.priority[1]`, `res.score(...)`).
-  The steps `filter_counts`, `generate_lrs_table`, `generate_hyperedges`, `generate_adjacency_matrix`, `generate_inf_mat`,
-  `generate_metadata`, `prioritize_lr` and `score_hypercom` can be run one by one; they write a file only when given `outfile` /
-  `outdir`.
+  `hypercom.run_anndata()` runs it on an AnnData as scanpy keeps it (counts from a layer, `adata.raw` or X; results also in
+  `adata.uns`; scanpy itself is needed only for plots); `add_scores()` puts cell scores into `adata.obs`. `run()` returns a
+  `HyperComResult` (`res.priority[1]`, `res.score(...)`). The steps `filter_counts`, `generate_lrs_table`, `generate_hyperedges`,
+  `generate_adjacency_matrix`, `generate_inf_mat`, `generate_metadata`, `prioritize_lr` and `score_hypercom` can be run one by one;
+  they write a file only when given `outfile` / `outdir`.
 * **Same results as R.** The scoring, screening and influence kernels are the R package's C++ code (the shared core), compiled into
   the extension `hypercom._core`: started from the same influence matrix, scores, priorities, p-values and order equal R's to the
   last bit.
@@ -18,6 +18,7 @@ First version of the Python port of the R package HyperCom (follows R HyperCom 0
   big data.
 * **Input checks before any file is written**, each saying what to do: transposed counts, scaled (negative) counts, a database of
   another species, duplicate cell or metadata row names, cells named like genes, text columns in a counts table, missing sample or
-  group labels, samples of one cell, and every argument (`seed`, `threads`, `layer`, `outdir`, ...). Steps given each other's
-  objects (e.g. `adj` and `inf_mat` swapped) say so. Missing (NaN) counts count as 0, with a warning; gene names that look like
-  Ensembl IDs are named in the message or a warning; long lists in messages show their first 10 names.
+  group labels, samples of one cell, a SpatialData or a file path given for the data, and every argument (`seed`, `threads`, `layer`,
+  `outdir`, ...). Steps given each other's objects (e.g. `adj` and `inf_mat` swapped) say so. Missing (NaN) counts count as 0, with a
+  warning; gene names that look like Ensembl IDs are named in the message or a warning; long lists in messages show their first 10
+  names.

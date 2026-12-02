@@ -79,11 +79,11 @@ One call runs the whole analysis.
   `res.priority` is then None and `6.priority` is not written.
 
 ```python
-res = hypercom.run_scanpy(adata, lrdb, sample="sample", group="condition", significance=True, seed=1,
+res = hypercom.run_anndata(adata, lrdb, sample="sample", group="condition", significance=True, seed=1,
                           outdir="overview", verbose=False)
 ```
 
-`run_scanpy` reads the counts and metadata from the AnnData. With counts and metadata as separate tables, use
+`run_anndata` reads the counts and metadata from the AnnData. With counts and metadata as separate tables, use
 `hypercom.run(lrdb, counts, metadata, sample="sample", group="condition", ...)` with the same options.
 
 `res` holds the results, and they are also saved to `outdir` (`outdir=None` saves nothing):
@@ -104,7 +104,7 @@ for folder, _, files in os.walk("overview"):
         print(os.path.join(folder, f))
 ```
 
-`run_scanpy` also keeps the ranked pairs in `adata.uns["hypercom"]`, so `adata.write_h5ad(...)` saves them with the data.
+`run_anndata` also keeps the ranked pairs in `adata.uns["hypercom"]`, so `adata.write_h5ad(...)` saves them with the data.
 
 ## 3. Ranked ligand-receptor pairs
 

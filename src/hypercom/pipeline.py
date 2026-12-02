@@ -1,4 +1,4 @@
-"""The whole pipeline: run() on counts and cell metadata, run_scanpy() on a scanpy AnnData"""
+"""The whole pipeline: run() on counts and cell metadata, run_anndata() on an AnnData (as scanpy keeps it)"""
 from __future__ import annotations
 
 import dataclasses
@@ -138,6 +138,7 @@ def run(lrdb: pd.DataFrame, counts, metadata: pd.DataFrame | None = None, *, sam
         A HyperComResult; with outdir the same results are written there: 0.counts.h5ad, 1.lrs.csv, 2.hyperedges.csv, 3.adj.npz,
         4.inf_mat.npz, 5.metadata.csv and 6.priority/priority.<weight>.csv
     """
+    utils.check_data_object(counts, "counts")
     lrdb = preprocess.clean_lrdb(lrdb)
     if metadata is not None or any(x is not None for x in (sample, group, keep)):
         metadata_step.check_columns(metadata, sample, group, keep)
@@ -216,8 +217,8 @@ def run(lrdb: pd.DataFrame, counts, metadata: pd.DataFrame | None = None, *, sam
     return HyperComResult(priority=priority, metadata=meta, inf_mat=inf_mat, adj=adj, lrs=lrs)
 
 
-def scanpy_counts(adata, layer=None, use_raw=None, verbose=False):
-    """Pick the counts of a scanpy AnnData: a layer, else adata.raw (all genes, before scaling), else X
+def anndata_counts(adata, layer=None, use_raw=None, verbose=False):
+    """Pick the counts of an AnnData as scanpy workflows keep them: a layer, else adata.raw (all genes, before scaling), else X
 
     Args:
         adata: An AnnData
@@ -254,11 +255,11 @@ def has_negative(X):
     return data.size > 0 and np.nanmin(data) < 0
 
 
-def run_scanpy(adata, lrdb: pd.DataFrame, *, sample: str | None = None, group: str | None = None, keep: Sequence[str] | None = None,
-               layer: str | None = None, use_raw: bool | None = None, key_added: str | None = "hypercom", **kwargs) -> HyperComResult:
-    """Run the HyperCom pipeline on a scanpy AnnData
+def run_anndata(adata, lrdb: pd.DataFrame, *, sample: str | None = None, group: str | None = None, keep: Sequence[str] | None = None,
+                layer: str | None = None, use_raw: bool | None = None, key_added: str | None = "hypercom", **kwargs) -> HyperComResult:
+    """Run the HyperCom pipeline on an AnnData
 
-    `run_scanpy` runs `run` on the counts of an AnnData as scanpy workflows keep them, with adata.obs as the cell metadata, and stores
+    `run_anndata` runs `run` on the counts of an AnnData as scanpy workflows keep them, with adata.obs as the cell metadata, and stores
     the ranked pairs in adata.uns[key_added]
 
     The counts are read from layer when given (e.g. "counts"), else from adata.raw when X has been scaled (negative values) or
@@ -279,11 +280,12 @@ def run_scanpy(adata, lrdb: pd.DataFrame, *, sample: str | None = None, group: s
     Returns:
         A HyperComResult
     """
+    utils.check_data_object(adata, "adata")
     if not isinstance(adata, anndata.AnnData):
         raise TypeError("adata must be an AnnData with cells as observations and genes as variables, not " + utils.type_article(adata)
-                        + (": the order is run_scanpy(adata, lrdb, ...)" if isinstance(lrdb, anndata.AnnData) else
+                        + (": the order is run_anndata(adata, lrdb, ...)" if isinstance(lrdb, anndata.AnnData) else
                            "; for counts and metadata as dataframes use hypercom.run(lrdb, counts, metadata, ...)"))
-    counts = scanpy_counts(adata, layer, use_raw, kwargs.get("verbose", True) is True)
+    counts = anndata_counts(adata, layer, use_raw, kwargs.get("verbose", True) is True)
     res = run(lrdb, counts, adata.obs, sample=sample, group=group, keep=keep, **kwargs)
     if key_added is not None and res.priority is not None:
         adata.uns[key_added] = {"priority": {prioritize_step.weight_name(w): h5ad_ready(df) for w, df in res.priority.items()},

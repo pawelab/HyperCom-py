@@ -53,6 +53,42 @@ def type_article(x):
     return ("an " if name[:1].lower() in "aeiou" else "a ") + name
 
 
+def read_hint(path):
+    """The line that reads a data file or folder into Python, by its name (see the README's "Your data")"""
+    name = path.lower().rstrip("/\\")
+    if name.endswith(".h5ad"):
+        return f"adata = anndata.read_h5ad({path!r})"
+    if name.endswith(".h5"):
+        return f"adata = scanpy.read_10x_h5({path!r}) (10x Genomics .h5)"
+    if name.endswith(".zarr"):
+        return f"adata = spatialdata.read_zarr({path!r}).tables[\"table\"] (SpatialData)"
+    if name.endswith((".csv", ".csv.gz", ".tsv", ".tsv.gz", ".txt", ".txt.gz")):
+        return f"counts = pandas.read_csv({path!r}, index_col=0) with cells as rows, then hypercom.run(lrdb, counts, metadata, ...)"
+    if name.endswith(".rds"):
+        return "write it from R as an .h5ad file (see the README's \"Your data\"), then adata = anndata.read_h5ad(...)"
+    if name.endswith((".mtx", ".mtx.gz")) or os.path.isdir(path):
+        folder = path if os.path.isdir(path) else os.path.dirname(path) or "."
+        return f"adata = scanpy.read_10x_mtx({folder!r}) (a 10x folder of matrix.mtx.gz, features.tsv.gz and barcodes.tsv.gz)"
+
+    return ("adata = anndata.read_h5ad(file) for .h5ad, scanpy.read_10x_h5(file) for a 10x .h5 file, scanpy.read_10x_mtx(folder) for a "
+            "10x folder")
+
+
+def check_data_object(x, arg):
+    """Stop when data given as arg is a SpatialData (an object with tables, found without importing spatialdata) or a file path
+    instead of an AnnData or a dataframe, with the line that fixes it"""
+    if hasattr(x, "tables") and not hasattr(x, "obs_names"):
+        names = [str(k) for k in x.tables.keys()] if hasattr(x.tables, "keys") else []
+        table = names[0] if len(names) == 1 else "table"
+        raise TypeError(f"{arg} is a SpatialData; HyperCom reads its table of cells (an AnnData with the counts and cell metadata): "
+                        f"hypercom.run_anndata(sdata.tables[\"{table}\"], lrdb, ...)"
+                        + (f"; its tables: {name_list(names)}" if len(names) > 1 else ""))
+    if isinstance(x, (str, os.PathLike)):
+        raise TypeError(f"{arg} is a file path, not data: read it first, " + read_hint(os.fspath(x)) + ", and give that")
+
+    return None
+
+
 def internal_error(what):
     """A RuntimeError for a state the code should never reach"""
     return RuntimeError(f"internal error ({what}); please report it at {ISSUES}")

@@ -227,7 +227,7 @@ def test_backed_anndata(fixture_inputs, tmp_path, want):
     adata.write_h5ad(tmp_path / "a.h5ad")
     backed = anndata.read_h5ad(tmp_path / "a.h5ad", backed="r")
     same_priority(run(fixture_inputs, counts=backed), want)
-    res = hypercom.run_scanpy(backed, lrdb, sample="sample", group="condition", outdir=None, threads=2, verbose=False, backend="cpu")
+    res = hypercom.run_anndata(backed, lrdb, sample="sample", group="condition", outdir=None, threads=2, verbose=False, backend="cpu")
     same_priority(res, want)
     backed.file.close()
 
@@ -338,13 +338,45 @@ def test_swapped_adj_and_inf_mat(fixture_inputs):
         hypercom.score_hypercom(s.adj, s.metadata, "Thbs1", "Sdc4")
 
 
+class FakeSpatialData:
+    """What a SpatialData shows HyperCom: tables of cells keyed by name (spatialdata is not imported)"""
+
+    def __init__(self, tables):
+        self.tables = tables
+
+
+def test_spatialdata_and_paths_named(fixture_inputs, tmp_path):
+    """A SpatialData or a file path given for the data stops with the line that reads it; the SpatialData's table runs"""
+    counts, metadata, lrdb = fixture_inputs
+    adata = anndata.AnnData(X=counts.X.copy(), obs=metadata.copy(), var=counts.var.copy())
+    sdata = FakeSpatialData({"table": adata})
+    for call in (lambda: hypercom.run_anndata(sdata, lrdb), lambda: hypercom.run(lrdb, sdata)):
+        with pytest.raises(TypeError, match=r"is a SpatialData; HyperCom reads its table of cells .*: "
+                                            r'hypercom\.run_anndata\(sdata\.tables\["table"\], lrdb, \.\.\.\)$'):
+            call()
+    with pytest.raises(TypeError, match=r'sdata\.tables\["table"\].*; its tables: cells, table$'):
+        hypercom.run_anndata(FakeSpatialData({"cells": adata, "table": adata}), lrdb)
+    res = hypercom.run_anndata(sdata.tables["table"], lrdb, sample="sample", group="condition", outdir=None, threads=2, verbose=False,
+                               backend="cpu", prioritize=False)
+    assert res.priority is None and len(res.lrs) > 0
+    for path, fix in [("data/x.h5ad", r"adata = anndata\.read_h5ad\('data/x\.h5ad'\)"),
+                      ("filtered_feature_bc_matrix.h5", r"adata = scanpy\.read_10x_h5\('filtered_feature_bc_matrix\.h5'\)"),
+                      (str(tmp_path), r"adata = scanpy\.read_10x_mtx\("),
+                      ("run/matrix.mtx.gz", r"adata = scanpy\.read_10x_mtx\('run'\)"),
+                      ("counts.csv", r"counts = pandas\.read_csv\('counts\.csv', index_col=0\)"),
+                      ("seurat.rds", r"write it from R as an \.h5ad file")]:
+        with pytest.raises(TypeError, match=r"^adata is a file path, not data: read it first, " + fix):
+            hypercom.run_anndata(path, lrdb)
+    with pytest.raises(TypeError, match=r"^counts is a file path, not data: read it first, adata = anndata\.read_h5ad"):
+        hypercom.run(lrdb, tmp_path / "x.h5ad")
+
 def test_wrong_objects_named(fixture_inputs):
     counts, metadata, lrdb = fixture_inputs
     adata = anndata.AnnData(X=counts.X.copy(), obs=metadata.copy(), var=counts.var.copy())
-    with pytest.raises(TypeError, match=r"adata must be an AnnData .*, not a DataFrame: the order is run_scanpy\(adata, lrdb, \.\.\.\)"):
-        hypercom.run_scanpy(lrdb, adata)
+    with pytest.raises(TypeError, match=r"adata must be an AnnData .*, not a DataFrame: the order is run_anndata\(adata, lrdb, \.\.\.\)"):
+        hypercom.run_anndata(lrdb, adata)
     with pytest.raises(TypeError, match=r"not a DataFrame; for counts and metadata as dataframes use hypercom\.run"):
-        hypercom.run_scanpy(counts_frame(counts), lrdb)
+        hypercom.run_anndata(counts_frame(counts), lrdb)
     lr_counts = hypercom.filter_counts(adata, lrdb)
     with pytest.raises(TypeError, match="hyperedges must be a dataframe from generate_hyperedges .*, not an AnnData"):
         hypercom.generate_adjacency_matrix(lr_counts)
@@ -405,13 +437,13 @@ def test_memory_message_says_what_helps():
     assert "give more with the memory_gb argument, or split the cells into more samples" in str(err.value)
 
 
-def test_run_scanpy_says_it_reads_raw(fixture_inputs, capsys):
+def test_run_anndata_says_it_reads_raw(fixture_inputs, capsys):
     counts, metadata, lrdb = fixture_inputs
     adata = anndata.AnnData(X=counts.X.toarray(), obs=metadata.copy(), var=counts.var.copy())
     adata.raw = adata.copy()
     adata.X = adata.X - 1.0
-    hypercom.run_scanpy(adata, lrdb, sample="sample", group="condition", outdir=None, threads=2, backend="cpu", prioritize=False)
+    hypercom.run_anndata(adata, lrdb, sample="sample", group="condition", outdir=None, threads=2, backend="cpu", prioritize=False)
     assert "Counts read from adata.raw: X has negative values (scaled)" in capsys.readouterr().out
-    hypercom.run_scanpy(adata, lrdb, sample="sample", group="condition", outdir=None, threads=2, backend="cpu", prioritize=False,
+    hypercom.run_anndata(adata, lrdb, sample="sample", group="condition", outdir=None, threads=2, backend="cpu", prioritize=False,
                         verbose=False)
     assert capsys.readouterr().out == ""

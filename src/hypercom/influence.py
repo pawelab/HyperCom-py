@@ -1,10 +1,10 @@
 """Pipeline step 4: the influence matrix (methods woodbury, lu, chol; woodbury kept as its factors)
 
-The woodbury factors and blocks are the R package's, from the shared C++ core (hypercom._core; src/core/influence.h): every entry is
-summed over its node's hyperedges in ascending order, so entries that are equal in exact arithmetic (cells with the same genes) come
-out equal to the bit, and exactly tied scores stay tied as in R. BLAS products would round them differently by position and break
-those ties. The inverse of the hyperedge matrix is the core's too (src/core/chol.h, no LAPACK), so the factors are R's to the bit on every
-computer.
+The woodbury factors and blocks are the R package's, from the shared C++ core (hypercom._core; csrc/core/influence.h): every entry
+is summed over its node's hyperedges in ascending order, so entries that are equal in exact arithmetic (cells with the same genes)
+come out equal to the bit, and exactly tied scores stay tied as in R. BLAS products would round them differently by position and
+break those ties. The inverse of the hyperedge matrix is the core's too (csrc/core/chol.h, no LAPACK), so the factors are R's to the
+bit on every computer.
 """
 import numpy as np
 import scipy.linalg

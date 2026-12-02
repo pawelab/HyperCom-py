@@ -1,5 +1,6 @@
 """Pipeline steps 2-3: hyperedges, and the adjacency matrix of the hypergraph kept as its incidence"""
 
+import anndata
 import numpy as np
 import pandas as pd
 import scipy.sparse
@@ -16,7 +17,8 @@ def generate_hyperedges(counts, lrs, *, outfile=None):
 
     This function takes filtered counts and a table of ligand-receptor interactions and returns a table of hyperedges: one per
     ligand-receptor interaction (its genes) and one per gene (the gene and the cells that express it). Cells are nodes named by
-    the cell names of counts, so they must be unique (prefix barcodes with their sample when merging samples). Only the largest
+    the cell names of counts, so they must be unique (prefix barcodes with their sample when merging samples), and a cell that
+    expresses a gene must not be named like a gene. Only the largest
     connected part of the hypergraph is kept (the first of equally large parts): cells and genes that no path of hyperedges joins
     to it could neither send nor receive anything, and are left out with a warning that counts them.
 
@@ -28,6 +30,8 @@ def generate_hyperedges(counts, lrs, *, outfile=None):
         A dataframe with one row per node of each hyperedge: columns edge (an interaction or a gene), node (a gene or cell in it)
         and weight (1)
     """
+    if not isinstance(counts, anndata.AnnData):
+        raise TypeError("counts must be an AnnData from filter_counts, not " + utils.type_article(counts))
     edges = hyperedge_table(counts, preprocess.clean_lrdb(lrs, "lrs", empty_ok=True))
 
     if outfile is not None:
@@ -41,12 +45,6 @@ def hyperedge_table(counts, lrs):
     cells = np.asarray(counts.obs_names.astype(str))
     check_cell_names(cells)
     count_genes = np.asarray(counts.var_names.astype(str))
-    lr_genes = set(preprocess.lrdb_genes(lrs)) | set(count_genes)
-    named_like_genes = [c for c in cells if c in lr_genes]
-    if named_like_genes:
-        raise ValueError("cell names of counts must differ from the gene names (cells and genes are both nodes of the hypergraph, so they "
-                         "would merge); cells named like a gene: " + ", ".join(named_like_genes[:10]) + ". Rename these cells, e.g. with "
-                         "their sample as prefix")
 
     lr = lrs.iloc[:, 1:].to_numpy(dtype=object)
     lr_edge = np.repeat(lrs.iloc[:, 0].astype(str).to_numpy(), lr.shape[1])
@@ -62,6 +60,7 @@ def hyperedge_table(counts, lrs):
     cell_idx = np.repeat(np.arange(X.shape[0]), np.diff(X.indptr))
 
     genes = pd.unique(np.concatenate([count_genes, lr_edges["node"].to_numpy(dtype=str)]))
+    preprocess.check_gene_named_cells(cells, np.bincount(cell_idx[expressed], minlength=X.shape[0]) > 0, genes)
     gene_pos = pd.Index(genes)
     gene_idx = gene_pos.get_indexer(count_genes)
     L = len(lrs)
@@ -91,7 +90,7 @@ def check_cell_names(cells):
     dup_cells = pd.unique(cells[pd.Index(cells).duplicated()])
     if len(dup_cells) > 0:
         raise ValueError("cell names used by several cells of counts (prefix them with their sample when merging samples): "
-                         + ", ".join(dup_cells[:10]) + (f" and {len(dup_cells) - 10} more" if len(dup_cells) > 10 else ""))
+                         + utils.name_list(dup_cells))
 
     return None
 
@@ -227,6 +226,9 @@ def generate_adjacency_matrix(hyperedges, *, outfile=None):
     Returns:
         An Adjacency holding H, the sparse node x hyperedge incidence counts
     """
+    if not isinstance(hyperedges, pd.DataFrame):
+        raise TypeError("hyperedges must be a dataframe from generate_hyperedges (columns edge and node), not "
+                        + utils.type_article(hyperedges))
     adj = Adjacency(*hyperedge_incidence(hyperedges))
 
     if outfile is not None:

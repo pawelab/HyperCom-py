@@ -46,8 +46,7 @@ class HyperComResult:
 
 
 def check_run_cells(X, cells, metadata, sample, group, memory_gb, inf_mat_method, interactions):
-    """Stop before any file is written when expressing cells have a missing or "gene" sample or group, when scoring cannot fit, or
-    when a sample has fewer than 2 expressing cells"""
+    """Stop before any file is written when expressing cells have a missing or "gene" sample or group, or when scoring cannot fit"""
     expressing = cells[np.asarray((X > 0).sum(axis=1)).ravel() > 0]
     rows = metadata.loc[expressing]
     sample_vals = metadata_step.label_values(rows, sample, "all")
@@ -55,7 +54,22 @@ def check_run_cells(X, cells, metadata, sample, group, memory_gb, inf_mat_method
     metadata_step.check_labels(sample_vals, group_vals)
     factored = inf_mat_method == "woodbury" and interactions < len(expressing)
     kernel.kernel_type(kernel.cell_pairs(pd.Series(sample_vals).value_counts().to_numpy()), memory_gb, factored)
-    metadata_step.check_sample_sizes(sample_vals)
+
+
+def check_graph_samples(graph_cells, metadata, sample):
+    """Stop before any file is written when a sample has fewer than 2 cells in the hypergraph (graph_cells: cells that express a gene
+    and are connected to the rest), the check of generate_metadata made early on the same cells"""
+    metadata_step.check_sample_sizes(metadata_step.label_values(metadata.loc[graph_cells], sample, "all"))
+
+
+def without_gene_names(metadata, nodes, graph_cells):
+    """Leave out of metadata the rows of cells that are not in the hypergraph but are named like one of its genes (e.g. plate wells
+    named C3 that express no ligand or receptor gene): generate_metadata would take that gene for a cell"""
+    named_like_genes = metadata.index.isin(nodes) & ~metadata.index.isin(graph_cells)
+    if not named_like_genes.any():
+        return metadata
+
+    return metadata.loc[~named_like_genes]
 
 
 def warn_stale(outdir, weights):
@@ -64,10 +78,10 @@ def warn_stale(outdir, weights):
     stale = sorted(os.path.basename(f) for f in glob.glob(os.path.join(outdir, STEP_FILES["priority"], "priority.*.csv"))
                    if os.path.basename(f) not in wanted)
     if stale and weights:
-        utils.warn("outdir already holds priorities of other weights, which are kept: " + ", ".join(stale))
+        utils.warn("outdir already holds priorities of other weights, which are kept: " + utils.name_list(stale))
     elif stale:
         utils.warn("outdir already holds priorities of an earlier run, which are kept although this run ranks no pairs "
-                   "(prioritize=False): " + ", ".join(stale) + "; delete them, or give another outdir")
+                   "(prioritize=False): " + utils.name_list(stale) + "; delete them, or give another outdir")
 
     return None
 
@@ -87,11 +101,13 @@ def run(lrdb: pd.DataFrame, counts, metadata: pd.DataFrame | None = None, *, sam
     `res.score("Thbs1", "Sdc4")`. Ranking the pairs (prioritize_lr) takes most of the time; prioritize=False skips it.
 
     The input is checked first. Before the first file is written, the run stops when a cell that expresses a ligand or receptor gene
-    has a missing sample or group (or one named "gene"), and when the scoring cannot fit in memory (see memory_gb); it also stops
-    when no interaction of lrdb has all its genes expressed (e.g. lrdb of another species). Cells of counts that are not row names of
-    metadata are left out, with a warning, and so are cells and genes not connected to the rest of the hypergraph. Time and memory
-    grow with the square of the number of cells per sample. A run stopped while pairs are scored continues from the cache in
-    `<outdir>/6.priority/cache` when the same call is run again.
+    has a missing sample or group (or one named "gene"), when the scoring cannot fit in memory (see memory_gb), and when a sample has
+    fewer than 2 cells in the hypergraph (cells that express a ligand or receptor gene and are connected to the rest); it also stops
+    when no interaction of lrdb has all its genes expressed (e.g. lrdb of another species, or gene names that are not symbols).
+    Missing (NaN) counts are treated as 0, with a warning. Cells of counts that are not row names of metadata are left out, with a
+    warning, and so are cells and genes not connected to the rest of the hypergraph. Time and memory grow with the square of the
+    number of cells per sample. A run stopped while pairs are scored continues from the cache in `<outdir>/6.priority/cache` when the
+    same call is run again.
 
     Args:
         lrdb: A dataframe of ligand-receptor interactions, e.g. hypercom.load_lrdb("mouse")
@@ -136,6 +152,9 @@ def run(lrdb: pd.DataFrame, counts, metadata: pd.DataFrame | None = None, *, sam
     backend = score.choose_backend(backend)
     lr_genes = preprocess.lrdb_genes(lrdb)
     X, cells, genes = utils.read_counts(counts, layer, lr_genes)
+    all_genes = counts.columns if isinstance(counts, pd.DataFrame) else counts.var_names
+    ensembl = preprocess.looks_ensembl(all_genes)
+    preprocess.warn_ensembl(all_genes)
     if metadata is None:
         metadata = pd.DataFrame(index=cells)
     meta_cells = pd.Index(metadata.index.astype(str))
@@ -144,7 +163,7 @@ def run(lrdb: pd.DataFrame, counts, metadata: pd.DataFrame | None = None, *, sam
         if pd.Index(genes).isin(meta_cells).any():
             raise ValueError(preprocess.TRANSPOSED)
         raise ValueError("no cell of counts is a row name of metadata: the row names of metadata must be the cell names of the counts")
-    hypergraph.check_cell_names(cells)
+    hypergraph.check_cell_names(cells[in_metadata])
     if outdir is not None:
         warn_stale(outdir, weights if prioritize else [])
     if not in_metadata.all():
@@ -154,31 +173,34 @@ def run(lrdb: pd.DataFrame, counts, metadata: pd.DataFrame | None = None, *, sam
     cc_counts = preprocess.filter_lr_genes(X[np.flatnonzero(in_metadata)], cells[in_metadata], genes, lr_genes)
     lrs = preprocess.lrs_expressed(cc_counts, lrdb)
     if len(lrs) == 0:
-        raise ValueError(f"no interaction of lrdb has all its genes expressed in counts ({cc_counts.shape[1]} of its genes are): check that "
-                         "lrdb is of the species of counts (load_lrdb(\"mouse\") or load_lrdb(\"human\")) and that counts is cell x gene")
-    check_run_cells(cc_counts.X, np.asarray(cc_counts.obs_names, dtype=str), metadata, sample, group, memory_gb, inf_mat_method,
-                    preprocess.interaction_edges(lrs))
+        raise ValueError(preprocess.no_interaction(cc_counts.shape[1], ensembl))
+    cc_cells = np.asarray(cc_counts.obs_names, dtype=str)
+    check_run_cells(cc_counts.X, cc_cells, metadata, sample, group, memory_gb, inf_mat_method, preprocess.interaction_edges(lrs))
+    if verbose:
+        print(f"{cc_counts.shape[1]} ligand and receptor genes expressed; {len(lrs)} interactions of lrdb have all their genes expressed")
+    hyperedges = hypergraph.hyperedge_table(cc_counts, lrs)
+    adj = hypergraph.generate_adjacency_matrix(hyperedges)
+    expressing = np.asarray((cc_counts.X > 0).sum(axis=1)).ravel() > 0
+    graph_cells = cc_cells[expressing & pd.Index(cc_cells).isin(adj.nodes)]
+    check_graph_samples(graph_cells, metadata, sample)
     path = (lambda step: None) if outdir is None else (lambda step: os.path.join(outdir, STEP_FILES[step]))
     if outdir is not None:
         os.makedirs(outdir, exist_ok=True)
         cc_counts.write_h5ad(path("counts"))
-    if verbose:
-        print(f"{cc_counts.shape[1]} ligand and receptor genes expressed; {len(lrs)} interactions of lrdb have all their genes expressed")
-    hyperedges = hypergraph.hyperedge_table(cc_counts, lrs)
-    if outdir is not None:
         hyperedges.to_csv(path("hyperedges"), index=False)
-    adj = hypergraph.generate_adjacency_matrix(hyperedges, outfile=path("adj"))
+        adj.save(path("adj"))
     lrs = lrs.loc[preprocess.lrs_in_graph(lrs, adj.nodes)].reset_index(drop=True)
     if outdir is not None:
         lrs.to_csv(path("lrs"), index=False)
-    n_cells = int(pd.Index(adj.nodes).isin(cc_counts.obs_names).sum())
+    n_cells = len(graph_cells)
     del cc_counts, hyperedges
     inf_mat = influence.influence_of(adj, r, inf_mat_method, threads)
     if outdir is not None:
         inf_mat.save(path("inf_mat"))
     if verbose:
         print(f"Hypergraph of {n_cells} cells and {len(adj.nodes) - n_cells} genes; influence matrix made (method \"{inf_mat_method}\")")
-    meta = metadata_step.generate_metadata(inf_mat, metadata, sample=sample, group=group, keep=keep, outfile=path("metadata"))
+    meta = metadata_step.generate_metadata(inf_mat, without_gene_names(metadata, adj.nodes, graph_cells), sample=sample, group=group,
+                                           keep=keep, outfile=path("metadata"))
     priority = None
     if prioritize:
         utils.check_outdir(path("priority"))
@@ -191,13 +213,14 @@ def run(lrdb: pd.DataFrame, counts, metadata: pd.DataFrame | None = None, *, sam
     return HyperComResult(priority=priority, metadata=meta, inf_mat=inf_mat, adj=adj, lrs=lrs)
 
 
-def scanpy_counts(adata, layer=None, use_raw=None):
+def scanpy_counts(adata, layer=None, use_raw=None, verbose=False):
     """Pick the counts of a scanpy AnnData: a layer, else adata.raw (all genes, before scaling), else X
 
     Args:
         adata: An AnnData
         layer: A layer name, or None
         use_raw: Whether to read adata.raw; None reads it when X has negative values (scaled) or adata.raw has more genes
+        verbose: Whether to say why adata.raw is read when use_raw is None
     Returns:
         An AnnData of counts with adata's cells
     """
@@ -205,11 +228,15 @@ def scanpy_counts(adata, layer=None, use_raw=None):
         if use_raw:
             raise ValueError("give layer or use_raw=True, not both")
         if layer not in adata.layers:
-            raise ValueError(f"layer \"{layer}\" is not a layer of adata; its layers: " + (", ".join(adata.layers.keys()) or "none")
+            raise ValueError(f"layer \"{layer}\" is not a layer of adata; its layers: " + (utils.name_list(adata.layers.keys()) or "none")
                              + " (layer=None reads adata.raw or X)")
         return anndata.AnnData(X=adata.layers[layer], obs=pd.DataFrame(index=adata.obs_names), var=pd.DataFrame(index=adata.var_names))
     if use_raw is None:
-        use_raw = adata.raw is not None and (adata.raw.n_vars > adata.n_vars or has_negative(adata.X))
+        more_genes = adata.raw is not None and adata.raw.n_vars > adata.n_vars
+        use_raw = adata.raw is not None and (more_genes or has_negative(adata.X))
+        if use_raw and verbose:
+            print("Counts read from adata.raw: " + (f"it holds more genes than X ({adata.raw.n_vars} and {adata.n_vars})" if more_genes
+                                                    else "X has negative values (scaled)") + "; give layer= or use_raw=False to choose")
     if use_raw:
         if adata.raw is None:
             raise ValueError("use_raw=True but adata has no raw counts (adata.raw is None): give use_raw=None, or a layer of counts")
@@ -232,8 +259,8 @@ def run_scanpy(adata, lrdb: pd.DataFrame, *, sample: str | None = None, group: s
     the ranked pairs in adata.uns[key_added]
 
     The counts are read from layer when given (e.g. "counts"), else from adata.raw when X has been scaled (negative values) or
-    subset to highly variable genes (adata.raw holds more genes), else from X. Raw or log-normalized counts give the same results
-    (HyperCom uses whether each gene is above 0 in each cell); scaled data stops.
+    subset to highly variable genes (adata.raw holds more genes; verbose says which), else from X. Raw or log-normalized counts
+    give the same results (HyperCom uses whether each gene is above 0 in each cell); scaled data stops.
 
     Args:
         adata: An AnnData with cells as observations and genes as variables
@@ -249,7 +276,11 @@ def run_scanpy(adata, lrdb: pd.DataFrame, *, sample: str | None = None, group: s
     Returns:
         A HyperComResult
     """
-    counts = scanpy_counts(adata, layer, use_raw)
+    if not isinstance(adata, anndata.AnnData):
+        raise TypeError("adata must be an AnnData with cells as observations and genes as variables, not " + utils.type_article(adata)
+                        + (": the order is run_scanpy(adata, lrdb, ...)" if isinstance(lrdb, anndata.AnnData) else
+                           "; for counts and metadata as dataframes use hypercom.run(lrdb, counts, metadata, ...)"))
+    counts = scanpy_counts(adata, layer, use_raw, kwargs.get("verbose", True) is True)
     res = run(lrdb, counts, adata.obs, sample=sample, group=group, keep=keep, **kwargs)
     if key_added is not None and res.priority is not None:
         adata.uns[key_added] = {"priority": {prioritize_step.weight_name(w): h5ad_ready(df) for w, df in res.priority.items()},
@@ -282,6 +313,17 @@ def add_scores(adata, scores: pd.DataFrame, key: str = "hypercom", columns: Sequ
     Returns:
         None; adata.obs gets one column per score, NaN for cells without a score
     """
+    if isinstance(adata, pd.DataFrame) and isinstance(scores, anndata.AnnData):
+        raise TypeError("adata and scores are swapped: the order is add_scores(adata, scores, key=...)")
+    if not isinstance(adata, anndata.AnnData):
+        raise TypeError("adata must be an AnnData, not " + utils.type_article(adata))
+    if not isinstance(scores, pd.DataFrame):
+        raise TypeError("scores must be a dataframe from score_hypercom or res.score(), not " + utils.type_article(scores))
+    if "cell" not in scores.columns:
+        raise ValueError("scores has no column cell: give a dataframe from score_hypercom or res.score()")
+    absent = [c for c in columns if c not in scores.columns]
+    if absent:
+        raise ValueError("not columns of scores: " + utils.name_list(absent) + " (its columns: " + utils.name_list(scores.columns) + ")")
     by_cell = scores.set_index("cell")
     for col in columns:
         adata.obs[f"{key}_{col}"] = by_cell[col].reindex(adata.obs_names).to_numpy()

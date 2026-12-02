@@ -18,10 +18,39 @@ def warn(message):
     """Warn (UserWarning) at the user's call: the first caller outside the hypercom package"""
     frame = sys._getframe(1)
     level = 2
-    while frame is not None and os.path.abspath(frame.f_code.co_filename).startswith(PACKAGE_DIR):
+    while frame is not None and in_package(frame.f_code.co_filename):
         frame = frame.f_back
         level += 1
     warnings.warn(message, UserWarning, stacklevel=level)
+
+
+def in_package(path, package=None):
+    """Whether a file is in the hypercom package folder (not merely in a folder whose name starts like it, e.g. hypercom_scripts)"""
+    package = os.path.normcase(PACKAGE_DIR if package is None else package)
+    path = os.path.normcase(os.path.abspath(path))
+
+    return path.startswith(package.rstrip(os.sep) + os.sep)
+
+
+def name_list(names, n=10):
+    """Join names for a message: the first n, then ", ... (<N> in all)" when there are more
+
+    Args:
+        names: A list of names (any values, written with str)
+        n: An integer number of names to write
+    Returns:
+        A string
+    """
+    names = [str(x) for x in names]
+
+    return ", ".join(names[:n]) + (f", ... ({len(names)} in all)" if len(names) > n else "")
+
+
+def type_article(x):
+    """The type name of x with its article, for messages: "a DataFrame", "an AnnData" """
+    name = type(x).__name__
+
+    return ("an " if name[:1].lower() in "aeiou" else "a ") + name
 
 
 def internal_error(what):
@@ -51,16 +80,13 @@ def read_counts(counts, layer=None, genes=None):
         try:
             M = counts.to_numpy(dtype=np.float64, na_value=np.nan)
         except (ValueError, TypeError):
-            text = [str(c) for c in counts.columns if pd.to_numeric(counts[c], errors="coerce").isna().sum() > counts[c].isna().sum()]
-            raise ValueError("counts must hold numbers only, with cell names as row names and gene names as column names; columns with "
-                             "text: " + ", ".join(text[:10]) + ". Move a cell name column to the row names (e.g. counts.set_index(\"cell\")) "
-                             "and drop other text columns") from None
+            raise ValueError(not_numbers(counts)) from None
         X = scipy.sparse.csr_matrix(M)
         cells = np.asarray(counts.index.astype(str))
         genes = np.asarray(counts.columns.astype(str))
     elif hasattr(counts, "obs_names") and hasattr(counts, "var_names"):
         if layer is not None and layer not in counts.layers:
-            raise ValueError(f"layer \"{layer}\" is not a layer of counts; its layers: " + (", ".join(map(str, counts.layers.keys())) or "none")
+            raise ValueError(f"layer \"{layer}\" is not a layer of counts; its layers: " + (name_list(counts.layers.keys()) or "none")
                              + " (layer=None reads X)")
         if getattr(counts, "isbacked", False):
             keep = np.flatnonzero(counts.var_names.isin(list(genes))) if genes is not None else np.arange(counts.n_vars)
@@ -70,12 +96,28 @@ def read_counts(counts, layer=None, genes=None):
         cells = np.asarray(counts.obs_names.astype(str))
         genes = np.asarray(counts.var_names.astype(str))
     else:
-        raise TypeError("counts must be an AnnData or a pandas DataFrame with cells as rows and genes as columns, not a "
-                        + type(counts).__name__)
+        raise TypeError("counts must be an AnnData or a pandas DataFrame with cells as rows and genes as columns, not "
+                        + type_article(counts))
     X.eliminate_zeros()
     X.sort_indices()
 
     return X, cells, genes
+
+
+def not_numbers(counts):
+    """The message for a counts dataframe that does not convert to numbers: its columns with text, else its columns that are not of a
+    number type (columns are read by position, so repeated gene names are fine)"""
+    cols = [counts.iloc[:, k] for k in range(counts.shape[1])]
+    names = counts.columns
+    text = [names[k] for k, x in enumerate(cols) if pd.to_numeric(x, errors="coerce").isna().sum() > x.isna().sum()]
+    msg = "counts must hold numbers only, with cell names as row names and gene names as column names; "
+    if text:
+        return (msg + "columns with text: " + name_list(text) + ". Move a cell name column to the row names (e.g. "
+                "counts.set_index(\"cell\")) and drop other text columns")
+    other = [names[k] for k, x in enumerate(cols) if not pd.api.types.is_numeric_dtype(x)]
+
+    return (msg + ("columns that are not of a number type: " + name_list(other) + ". " if other else "")
+            + "Convert the counts to numbers, e.g. counts.apply(pd.to_numeric)")
 
 
 def available_cores():
@@ -194,7 +236,7 @@ def node_positions(names, nodes):
     pos = index.get_indexer(pd.Index(names))
     if (pos < 0).any():
         missing = [n for n, p in zip(names, pos, strict=True) if p < 0]
-        raise ValueError("not nodes of the graph: " + ", ".join(map(str, missing[:20])))
+        raise ValueError("not nodes of the graph: " + name_list(missing))
 
     return pos
 

@@ -13,19 +13,19 @@ def keep_columns(keep):
 def check_columns(metadata, sample=None, group=None, keep=None):
     """Stop unless metadata is a dataframe with distinct row names (cells) and the columns sample, group and keep"""
     if not isinstance(metadata, pd.DataFrame):
-        raise TypeError(f"metadata must be a pandas DataFrame with row names being cells (e.g. adata.obs), not a {type(metadata).__name__}")
+        raise TypeError("metadata must be a pandas DataFrame with row names being cells (e.g. adata.obs), not "
+                        + utils.type_article(metadata))
     for arg in [sample, group]:
         if arg is not None and not isinstance(arg, str):
             raise ValueError("sample and group must each be one column name of metadata, e.g. sample=\"sample\"")
     absent = [c for c in [sample, group, *(keep_columns(keep) or [])] if c is not None and c not in metadata.columns]
     if len(absent) > 0:
-        raise ValueError("not columns of metadata: " + ", ".join(map(str, absent)) + " (its columns: "
-                         + ", ".join(map(str, metadata.columns[:20])) + ")")
+        raise ValueError("not columns of metadata: " + utils.name_list(absent) + " (its columns: "
+                         + utils.name_list(metadata.columns) + ")")
     names = metadata.index.astype(str)
     if names.duplicated().any():
         dup = pd.unique(names[names.duplicated()])
-        raise ValueError("the row names of metadata (cell names) must be distinct; used more than once: " + ", ".join(dup[:10])
-                         + (f" and {len(dup) - 10} more" if len(dup) > 10 else ""))
+        raise ValueError("the row names of metadata (cell names) must be distinct; used more than once: " + utils.name_list(dup))
 
     return None
 
@@ -53,7 +53,8 @@ def generate_metadata(inf_mat, metadata, *, sample=None, group=None, keep=None, 
     This function takes an influence matrix and a metadata table and makes a table of the node name, sample and group of every
     node. Without sample all cells are in one sample ("all"), without group in one group ("none"). Nodes that are not cells of the
     metadata are genes: their sample and group are "gene", kept text and category columns get "gene" and kept number and boolean
-    columns get NaN. Kept columns named cell, sample or group are renamed (e.g. sample.1). Cells are compared only within their
+    columns get NaN. A metadata row named like a gene node would make that gene a cell, so leave such rows out (e.g. a well named C3
+    that expresses no gene; `run` does this). Kept columns named cell, sample or group are renamed (e.g. sample.1). Cells are compared only within their
     sample, so every sample needs at least 2 cells in the graph (cells that express a ligand or receptor gene). Sample and group are
     categories in order of first appearance in metadata, as the R package's factors.
 
@@ -164,7 +165,7 @@ def check_sample_sizes(sample_vals):
     small = sorted(str(s) for s in sizes.index[sizes < 2])
     if small:
         raise ValueError("every sample needs at least 2 cells in the graph (cells that express a ligand or receptor gene), as cells "
-                         "are compared only within their sample; remove the cells of: " + ", ".join(small))
+                         "are compared only within their sample; remove the cells of: " + utils.name_list(small))
 
     return None
 

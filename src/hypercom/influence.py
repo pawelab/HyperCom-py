@@ -229,6 +229,20 @@ def generate_inf_mat(adj, *, r=0.5, method=None, threads=None, outfile=None):
     return inf_mat
 
 
+def check_inf_mat(inf_mat, adj=None):
+    """Stop unless inf_mat is an influence matrix from generate_inf_mat (and adj, when given, an adjacency from
+    generate_adjacency_matrix), saying so when the two are swapped"""
+    if adj is not None and isinstance(adj, (Influence, DenseInfluence)) and isinstance(inf_mat, hypergraph.Adjacency):
+        raise TypeError("adj and inf_mat are swapped: give the adjacency from generate_adjacency_matrix first, then the influence matrix "
+                        "from generate_inf_mat, e.g. prioritize_lr(lrs, adj, inf_mat, metadata)")
+    if adj is not None and not isinstance(adj, hypergraph.Adjacency):
+        raise TypeError("adj must be an Adjacency from generate_adjacency_matrix, not " + utils.type_article(adj))
+    if not isinstance(inf_mat, (Influence, DenseInfluence)):
+        raise TypeError("inf_mat must be an influence matrix from generate_inf_mat (or load_inf_mat), not " + utils.type_article(inf_mat))
+
+    return None
+
+
 def check_method(method, arg="method"):
     """Return the influence method, "woodbury" for None, or stop naming the argument (arg)"""
     if method is None:

@@ -17,6 +17,7 @@ PASS_SLACK_DIV = CORE["pass_slack_div"]
 PASS_SLACK_MAX = CORE["pass_slack_max"]
 KEY_BITS = CORE["key_bits"]
 EXACT_BYTES = 18
+BASE_BYTES = 2.0 ** 30
 
 
 class Kernel:
@@ -133,7 +134,7 @@ def kernel_memory(K):
     K = float(K)
     memory = 3 * K + 6 * (K / MEMORY_PASSES + min(K / (PASS_SLACK_DIV * MEMORY_PASSES), PASS_SLACK_MAX))
 
-    return {"exact": 1.1 * EXACT_BYTES * K + 2.0 ** 30, "memory": 1.1 * memory + 2.0 ** 30}
+    return {"exact": 1.1 * EXACT_BYTES * K + BASE_BYTES, "memory": 1.1 * memory + BASE_BYTES}
 
 
 def format_gb(nbytes, digits=3):
@@ -171,8 +172,10 @@ def kernel_type(K, memory_gb=None, factored=True):
                       + available
                       + (": memory mode needs an influence matrix factored by method \"woodbury\" (data with no more cells than "
                          "interactions of two or more genes get a full matrix)" if not factored else "")
-                      + "; give more with the memory_gb argument, or split the cells into more samples (this changes the results: cells "
-                      "are compared only within their sample)")
+                      + ("; give more with the memory_gb argument (most of the estimate is a fixed base of about "
+                         f"{format_gb(BASE_BYTES)} for the rest of the run, which does not depend on the cells)" if least < 2 * BASE_BYTES
+                         else "; give more with the memory_gb argument, or split the cells into more samples (this changes the results: "
+                         "cells are compared only within their sample)"))
 
 
 def choose_kernel(inf_mat, metadata, memory_gb=None, verbose=False, backend="cpu"):

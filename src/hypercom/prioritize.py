@@ -7,6 +7,7 @@ from collections.abc import Sequence
 import numpy as np
 import pandas as pd
 
+from hypercom import influence
 from hypercom import kernel
 from hypercom import metadata as metadata_step
 from hypercom import preprocess
@@ -78,7 +79,9 @@ def check_weights(weights):
         weights = list(weights)
     except TypeError:
         raise ValueError("weights must be numbers of at least 0, e.g. [1, 0.5]") from None
-    if len(weights) == 0 or not all(isinstance(w, (int, float, np.integer, np.floating)) and not isinstance(w, bool)
+    if len(weights) == 0:
+        raise ValueError("weights is empty: give at least one weight of at least 0, e.g. weights=1 or [1, 0.5]")
+    if not all(isinstance(w, (int, float, np.integer, np.floating)) and not isinstance(w, bool)
                                     and np.isfinite(w) and w >= 0 for w in weights):
         raise ValueError("weights must be numbers of at least 0, e.g. [1, 0.5]")
     names = [weight_name(w) for w in weights]
@@ -162,6 +165,7 @@ def prioritize_lr(lrs: pd.DataFrame, adj, inf_mat, metadata: pd.DataFrame, *, we
         utils.check_flag(flag, name)
     kernel.check_memory(memory_gb)
     utils.check_outdir(outdir)
+    influence.check_inf_mat(inf_mat, adj)
     metadata_step.check_metadata(metadata, significance)
     lrs = preprocess.clean_lrdb(lrs, "lrs", empty_ok=True)
     in_graph = preprocess.lrs_in_graph(lrs, inf_mat.nodes)

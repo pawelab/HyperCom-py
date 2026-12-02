@@ -48,8 +48,32 @@ def test_transposed_counts(fixture_inputs):
 
 
 def test_lrdb_of_another_species(fixture_inputs):
-    with pytest.raises(ValueError, match=r"no interaction of lrdb has all its genes expressed .*load_lrdb\(\"human\"\)"):
+    species = r"check that lrdb is of the species of counts \(mouse genes like Tgfb1, human like TGFB1\) and that gene names are symbols"
+    with pytest.raises(ValueError, match=r"no interaction of lrdb has all its genes expressed .*" + species + " in that case$"):
         run(fixture_inputs, lrdb=hypercom.load_lrdb("human"))
+    counts, metadata, lrdb = fixture_inputs
+    upper = counts_frame(counts)
+    upper.columns = upper.columns.str.upper()
+    with pytest.raises(ValueError, match=species + " in that case$"):
+        run(fixture_inputs, counts=upper)
+
+
+def test_ensembl_gene_names(fixture_inputs, want):
+    counts, metadata, lrdb = fixture_inputs
+    df = counts_frame(counts)
+    ids = [f"ENSMUSG{k:011d}" for k in range(df.shape[1])]
+    with pytest.raises(ValueError, match=r"symbols in that case; the gene names of counts look like Ensembl IDs: give gene symbols"):
+        run(fixture_inputs, counts=df.set_axis(ids, axis=1))
+    extra = pd.DataFrame(0.0, index=df.index, columns=ids[:60])
+    with pytest.warns(UserWarning, match=r"^60 of the first 1,000 gene names of counts look like Ensembl IDs \(e\.g\. ENSMUSG00000000000\): "
+                      "HyperCom matches genes by symbol, so these genes are left out; give gene symbols$"):
+        same_priority(run(fixture_inputs, counts=pd.concat([df, extra], axis=1)), want)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        same_priority(run(fixture_inputs, counts=pd.concat([df, extra.iloc[:, :49]], axis=1)), want)
+    from hypercom import preprocess
+    assert preprocess.looks_ensembl(ids) and not preprocess.looks_ensembl(list(df.columns) + ids[:60])
+    assert preprocess.looks_ensembl(["ENSG00000105329"]) and not preprocess.looks_ensembl([])
 
 
 def test_scaled_counts(fixture_inputs):
@@ -63,8 +87,21 @@ def test_dataframe_and_nan_counts(fixture_inputs, want):
     counts, metadata, lrdb = fixture_inputs
     df = counts_frame(counts)
     same_priority(run(fixture_inputs, counts=df), want)
-    same_priority(run(fixture_inputs, counts=df.mask(df == 0)), want)
+    nan = df.mask(df == 0)
+    from hypercom import preprocess
+    lr_genes = set(preprocess.lrdb_genes(preprocess.clean_lrdb(lrdb)))
+    n = int(nan.loc[:, [g in lr_genes for g in nan.columns]].isna().to_numpy().sum())
+    with pytest.warns(UserWarning, match=rf"^counts has {n} missing values \(NaN\); they are treated as 0 \(gene not expressed in that "
+                      r"cell\)$") as rec:
+        same_priority(run(fixture_inputs, counts=nan), want)
+    assert rec[0].filename == __file__
     same_priority(run(fixture_inputs, counts=np.log1p(df)), want)
+    sparse = counts.copy()
+    sparse.X = sparse.X.copy()
+    sparse.X.data[:5] = np.nan
+    n = int(np.isnan(sparse.X.toarray()[:, [g in lr_genes for g in sparse.var_names]]).sum())
+    with pytest.warns(UserWarning, match=rf"^counts has {n} missing values \(NaN\)"):
+        hypercom.filter_counts(sparse, lrdb)
 
 
 def test_text_column_in_counts(fixture_inputs):
@@ -73,6 +110,15 @@ def test_text_column_in_counts(fixture_inputs):
     df.insert(0, "celltype", metadata["celltype"].to_numpy())
     with pytest.raises(ValueError, match=r"counts must hold numbers only.*columns with text: celltype"):
         run(fixture_inputs, counts=df)
+    repeated = pd.concat([df, df.iloc[:, [1]]], axis=1)
+    with pytest.raises(ValueError, match=r"counts must hold numbers only.*columns with text: celltype\. Move"):
+        run(fixture_inputs, counts=repeated)
+    missing = counts_frame(counts).astype(object)
+    missing.iloc[0, 0] = pd.NA
+    with pytest.raises(ValueError, match=r"columns that are not of a number type: " + re.escape(str(missing.columns[0])) + r", .*"
+                       r"Convert the counts to numbers, e\.g\. counts\.apply\(pd\.to_numeric\)"):
+        run(fixture_inputs, counts=missing)
+    assert utils.read_counts(missing.apply(pd.to_numeric))[0].shape == missing.shape
 
 
 def test_numeric_and_boolean_labels(fixture_inputs, want):
@@ -114,6 +160,37 @@ def test_cell_named_like_a_gene(fixture_inputs, tmp_path):
                        metadata=md)
     with pytest.raises(ValueError, match="cells named like a gene: Thbs1"):
         hypercom.generate_hyperedges(renamed, hypercom.generate_lrs_table(renamed, lrdb))
+
+
+def test_gene_named_cell_without_expression(fixture_inputs):
+    """A cell that expresses no gene of the hypergraph is not a node, so its name may be a gene's (plate wells like C3), and so may a
+    cell's named like a gene of lrdb that no cell expresses: both run as with other names"""
+    counts, metadata, lrdb = fixture_inputs
+    df = counts_frame(counts)
+    df.iloc[0] = 0.0
+    want = run(fixture_inputs, counts=df).priority[1]
+    renamed = df.rename(index={df.index[0]: "Thbs1"})
+    md = metadata.rename(index={df.index[0]: "Thbs1"})
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        same_priority(run(fixture_inputs, counts=renamed, metadata=md), want)
+    lr = hypercom.filter_counts(renamed, lrdb)
+    hypercom.generate_hyperedges(lr, hypercom.generate_lrs_table(lr, lrdb))
+    kept = set(hypercom.filter_counts(counts, lrdb).var_names)
+    unexpressed = [g for g in hypercom.preprocess.lrdb_genes(hypercom.preprocess.clean_lrdb(lrdb)) if g not in kept][0]
+    name = counts.obs_names[1]
+    want = run(fixture_inputs).priority[1]
+    same_priority(run(fixture_inputs, counts=counts_frame(counts).rename(index={name: unexpressed}),
+                      metadata=metadata.rename(index={name: unexpressed})), want)
+
+
+def test_duplicate_names_of_cells_left_out(fixture_inputs):
+    """Cells of counts that metadata leaves out are not checked for duplicate names: they are left out, with a warning"""
+    counts, metadata, lrdb = fixture_inputs
+    df = counts_frame(counts)
+    dup = pd.concat([df, df.iloc[:2].set_axis(["extra", "extra"], axis=0)])
+    with pytest.warns(UserWarning, match="^2 cells of counts are not in metadata and are left out$"):
+        same_priority(run(fixture_inputs, counts=dup), run(fixture_inputs).priority[1])
 
 
 def test_one_cell_sample(fixture_inputs, tmp_path):
@@ -220,3 +297,110 @@ def test_readme_quick_start(tmp_path, monkeypatch):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", UserWarning)
             exec(compile(blocks[1], "README plot", "exec"), ns)
+
+
+def test_sample_of_cells_left_out_of_the_graph(fixture_inputs, want):
+    """A sample whose only cells in the graph are not connected to the rest of the hypergraph does not stop the run before any file is
+    written: these cells are left out (with a warning) before the sample sizes are checked, as generate_metadata does"""
+    counts, metadata, lrdb = fixture_inputs
+    df = counts_frame(counts)
+    df["Fakel"] = 0.0
+    df["Faker"] = 0.0
+    lonely = pd.DataFrame(0.0, index=["lonely"], columns=df.columns)
+    lonely[["Fakel", "Faker"]] = 1.0
+    fake = pd.DataFrame({lrdb.columns[0]: ["FAKEL_FAKER"], "ligand": ["Fakel"], "r1": ["Faker"]})
+    lr = pd.concat([lrdb, fake], ignore_index=True)
+    md = pd.concat([metadata, pd.DataFrame({"sample": ["alone"], "condition": ["TAC"]}, index=["lonely"])])
+    with pytest.warns(UserWarning, match="^1 cells and 2 genes are not connected to the rest of the hypergraph and are left out$"):
+        same_priority(run(fixture_inputs, counts=pd.concat([df, lonely]), metadata=md, lrdb=lr), want)
+
+
+def test_swapped_adj_and_inf_mat(fixture_inputs):
+    s = run(fixture_inputs, prioritize=False)
+    with pytest.raises(TypeError, match=r"adj and inf_mat are swapped: .*prioritize_lr\(lrs, adj, inf_mat, metadata\)"):
+        hypercom.prioritize_lr(s.lrs, s.inf_mat, s.adj, s.metadata, verbose=False)
+    with pytest.raises(TypeError, match="adj must be an Adjacency from generate_adjacency_matrix, not a DataFrame"):
+        hypercom.prioritize_lr(s.lrs, s.lrs, s.inf_mat, s.metadata, verbose=False)
+    with pytest.raises(TypeError, match="inf_mat must be an influence matrix from generate_inf_mat .*, not an Adjacency"):
+        hypercom.prioritize_lr(s.lrs, s.adj, s.adj, s.metadata, verbose=False)
+    with pytest.raises(TypeError, match="inf_mat must be an influence matrix from generate_inf_mat .*, not an Adjacency"):
+        hypercom.score_hypercom(s.adj, s.metadata, "Thbs1", "Sdc4")
+
+
+def test_wrong_objects_named(fixture_inputs):
+    counts, metadata, lrdb = fixture_inputs
+    adata = anndata.AnnData(X=counts.X.copy(), obs=metadata.copy(), var=counts.var.copy())
+    with pytest.raises(TypeError, match=r"adata must be an AnnData .*, not a DataFrame: the order is run_scanpy\(adata, lrdb, \.\.\.\)"):
+        hypercom.run_scanpy(lrdb, adata)
+    with pytest.raises(TypeError, match=r"not a DataFrame; for counts and metadata as dataframes use hypercom\.run"):
+        hypercom.run_scanpy(counts_frame(counts), lrdb)
+    lr_counts = hypercom.filter_counts(adata, lrdb)
+    with pytest.raises(TypeError, match="hyperedges must be a dataframe from generate_hyperedges .*, not an AnnData"):
+        hypercom.generate_adjacency_matrix(lr_counts)
+    with pytest.raises(TypeError, match="counts must be an AnnData from filter_counts, not a DataFrame"):
+        hypercom.generate_lrs_table(counts_frame(counts), lrdb)
+    lrs = hypercom.generate_lrs_table(lr_counts, lrdb)
+    with pytest.raises(TypeError, match="counts must be an AnnData from filter_counts, not a DataFrame"):
+        hypercom.generate_hyperedges(counts_frame(counts), lrs)
+    with pytest.raises(ValueError, match=r"lrdb must be a dataframe .*, not a str"):
+        hypercom.filter_counts(adata, "mouse")
+    s = run(fixture_inputs, prioritize=False).score("Thbs1", "Sdc4")
+    with pytest.raises(TypeError, match=r"adata and scores are swapped: the order is add_scores\(adata, scores, key=\.\.\.\)"):
+        hypercom.add_scores(s, adata, key="x")
+    with pytest.raises(ValueError, match="scores has no column cell"):
+        hypercom.add_scores(adata, s.drop(columns="cell"))
+    with pytest.raises(ValueError, match="not columns of scores: nope"):
+        hypercom.add_scores(adata, s, columns=["nope"])
+    with pytest.raises(TypeError, match="counts must be an AnnData or a pandas DataFrame .*, not a ndarray"):
+        hypercom.filter_counts(counts.X.toarray(), lrdb)
+
+
+def test_long_lists_in_messages(fixture_inputs):
+    counts, metadata, lrdb = fixture_inputs
+    assert utils.name_list(range(3)) == "0, 1, 2"
+    assert utils.name_list(range(25)) == "0, 1, 2, 3, 4, 5, 6, 7, 8, 9, ... (25 in all)"
+    with pytest.raises(ValueError, match=r"remove the cells of: [^,]+(, [^,]+){9}, \.\.\. \([0-9]+ in all\)$") as err:
+        run(fixture_inputs, sample="UMAP_1")
+    assert len(str(err.value)) < 600
+
+
+def test_warning_points_past_similar_folder_names(tmp_path, monkeypatch):
+    """utils.warn skips the frames of the package folder only, not of a folder whose name starts like it (hypercom_scripts)"""
+    package = tmp_path / "hypercom"
+    monkeypatch.setattr(utils, "PACKAGE_DIR", str(package))
+    assert utils.in_package(str(package / "pipeline.py")) and utils.in_package(str(package / "sub" / "x.py"))
+    assert not utils.in_package(str(tmp_path / "hypercom_scripts" / "run.py"))
+    user = str(tmp_path / "hypercom_scripts" / "run.py")
+    with pytest.warns(UserWarning, match="^x$") as rec:
+        exec(compile("utils.warn('x')", user, "exec"), {"utils": utils})
+    assert rec[0].filename == user
+
+
+def test_empty_weights(fixture_inputs):
+    with pytest.raises(ValueError, match=r"^weights is empty: give at least one weight of at least 0, e\.g\. weights=1 or \[1, 0\.5\]$"):
+        run(fixture_inputs, weights=[])
+
+
+def test_memory_message_says_what_helps():
+    """When most of the estimate is the fixed base, only more memory helps; else splitting the samples does too"""
+    from hypercom import kernel
+    with pytest.raises(MemoryError) as err:
+        kernel.kernel_type(1e6, 0.5)
+    text = str(err.value)
+    assert "give more with the memory_gb argument (most of the estimate is a fixed base of about 1.07 GB" in text
+    assert "split" not in text
+    with pytest.raises(MemoryError) as err:
+        kernel.kernel_type(1e10, 1)
+    assert "give more with the memory_gb argument, or split the cells into more samples" in str(err.value)
+
+
+def test_run_scanpy_says_it_reads_raw(fixture_inputs, capsys):
+    counts, metadata, lrdb = fixture_inputs
+    adata = anndata.AnnData(X=counts.X.toarray(), obs=metadata.copy(), var=counts.var.copy())
+    adata.raw = adata.copy()
+    adata.X = adata.X - 1.0
+    hypercom.run_scanpy(adata, lrdb, sample="sample", group="condition", outdir=None, threads=2, backend="cpu", prioritize=False)
+    assert "Counts read from adata.raw: X has negative values (scaled)" in capsys.readouterr().out
+    hypercom.run_scanpy(adata, lrdb, sample="sample", group="condition", outdir=None, threads=2, backend="cpu", prioritize=False,
+                        verbose=False)
+    assert capsys.readouterr().out == ""

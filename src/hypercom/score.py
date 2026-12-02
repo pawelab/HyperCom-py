@@ -188,7 +188,7 @@ def check_genes(genes, nodes):
     absent = [g for g in dict.fromkeys(genes) if g not in nodes]
     if len(absent) > 0:
         raise ValueError("not nodes of inf_mat (not expressed, not in lrdb, not connected to the rest of the hypergraph, or another "
-                         "species or case): " + ", ".join(absent[:10]) + (f" and {len(absent) - 10} more" if len(absent) > 10 else ""))
+                         "species or case): " + utils.name_list(absent))
 
     return None
 
@@ -275,6 +275,8 @@ def score_hypercom(inf_mat, metadata, ligand=None, receptors=None, threads=None,
         (receiver - sender), avg (their mean), max (the larger) and hypercom (the sign of dif times the percent rank of its size
         times avg). A cell without a score (no path of hyperedges to the pair's genes) gets NaN
     """
+    from hypercom import influence
+    influence.check_inf_mat(inf_mat)
     threads = utils.get_threads(threads)
     metadata_step.check_metadata(metadata)
     kernel.check_memory(memory_gb)

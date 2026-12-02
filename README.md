@@ -18,20 +18,29 @@ Paper: [HyperCom: a hypergraph-based method to infer cell-resolved cell-cell com
 > **Using R?** Install the R package [HyperCom](https://github.com/pawelab/HyperCom#install) instead: the same method and results,
 > from a Seurat object, a SingleCellExperiment or a counts matrix. GPU acceleration is in Python only.
 
-Python 3.10 or newer. Not on PyPI yet, so pip builds it, which needs a C++ compiler (table below):
+Python 3.10 or newer, on Windows, macOS (Intel or Apple) or Linux:
 
 ```bash
-pip install "hypercom @ git+https://github.com/pawelab/HyperCom-py"
+pip install hypercom --find-links https://github.com/pawelab/HyperCom-py/releases/expanded_assets/v0.2.0
 pip install scanpy        # optional: plots and 10x readers
 ```
 
 Check that it works: run the [quick start](#quick-start) (under a minute).
+
+<details>
+<summary><b>Install from source (latest code; needs a C++ compiler)</b></summary>
+
+```bash
+pip install "hypercom @ git+https://github.com/pawelab/HyperCom-py"
+```
 
 | System | C++ compiler |
 |---|---|
 | Windows | [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/), workload "Desktop development with C++" |
 | macOS | `xcode-select --install` in the Terminal |
 | Linux | `sudo apt install build-essential` (Ubuntu, Debian) or `sudo dnf install gcc-c++` (Fedora, RHEL) |
+
+</details>
 
 <details>
 <summary><b>GPU (optional, NVIDIA): about 10× faster</b></summary>

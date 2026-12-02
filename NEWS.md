@@ -1,6 +1,6 @@
 # hypercom 0.2.0
 
-First version of the Python port of the R package HyperCom (follows R HyperCom 0.3.2).
+First version of the Python port of the R package HyperCom: the same method and results as R HyperCom 0.3.3.
 
 * **API.** `hypercom.run()` runs the whole pipeline on counts (AnnData or a DataFrame, cells as rows) and cell metadata;
   `hypercom.run_anndata()` runs it on an AnnData as scanpy keeps it (counts from a layer, `adata.raw` or X; results also in

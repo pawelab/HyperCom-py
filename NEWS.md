@@ -1,4 +1,4 @@
-# hypercom 0.2.0 (development)
+# hypercom 0.2.0
 
 First version of the Python port of the R package HyperCom (follows R HyperCom 0.3.2).
 

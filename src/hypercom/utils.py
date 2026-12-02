@@ -54,7 +54,7 @@ def type_article(x):
 
 
 def read_hint(path):
-    """The line that reads a data file or folder into Python, by its name (see the README's "Your data")"""
+    """The line that reads a data file or folder into Python, by its name (see the README's "Run on your data")"""
     name = path.lower().rstrip("/\\")
     if name.endswith(".h5ad"):
         return f"adata = anndata.read_h5ad({path!r})"
@@ -65,7 +65,7 @@ def read_hint(path):
     if name.endswith((".csv", ".csv.gz", ".tsv", ".tsv.gz", ".txt", ".txt.gz")):
         return f"counts = pandas.read_csv({path!r}, index_col=0) with cells as rows, then hypercom.run(lrdb, counts, metadata, ...)"
     if name.endswith(".rds"):
-        return "write it from R as an .h5ad file (see the README's \"Your data\"), then adata = anndata.read_h5ad(...)"
+        return "write it from R as an .h5ad file (see the README's \"Run on your data\"), then adata = anndata.read_h5ad(...)"
     if name.endswith((".mtx", ".mtx.gz")) or os.path.isdir(path):
         folder = path if os.path.isdir(path) else os.path.dirname(path) or "."
         return f"adata = scanpy.read_10x_mtx({folder!r}) (a 10x folder of matrix.mtx.gz, features.tsv.gz and barcodes.tsv.gz)"

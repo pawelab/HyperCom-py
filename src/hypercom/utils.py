@@ -77,7 +77,7 @@ def read_hint(path):
 def check_data_object(x, arg):
     """Stop when data given as arg is a SpatialData (an object with tables, found without importing spatialdata) or a file path
     instead of an AnnData or a dataframe, with the line that fixes it"""
-    if hasattr(x, "tables") and not hasattr(x, "obs_names"):
+    if hasattr(x, "tables") and not hasattr(x, "obs_names") and not isinstance(x, pd.DataFrame):  # a DataFrame may have a column "tables"
         names = [str(k) for k in x.tables.keys()] if hasattr(x.tables, "keys") else []
         table = names[0] if len(names) == 1 else "table"
         raise TypeError(f"{arg} is a SpatialData; HyperCom reads its table of cells (an AnnData with the counts and cell metadata): "

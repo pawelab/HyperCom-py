@@ -142,7 +142,10 @@ def solve_chol(A, rs, r, threads=1, core=False):
     """F = r D^-1/2 S^-1 D^1/2 with S = I - (1 - r) D^-1/2 A D^-1/2, in R's arithmetic; S^-1 by scipy's LAPACK, or by the core's
     inverse (core=True: woodbury's dense matrix on small data, R's to the bit)"""
     s = 1 / np.sqrt(rs)
-    S = -(1 - r) * (A * s[None, :] * s[:, None])  # entry (i, j), i > j: R's ((A_ij s_j) s_i) (1 - r) of its upper triangle
+    if core:  # the core reads the lower triangle: entry (i, j), i > j, as R's ((A_ij s_j) s_i) (1 - r) of its upper triangle
+        S = -(1 - r) * (A * s[None, :] * s[:, None])
+    else:  # cho_factor reads the upper triangle: entry (i, j), i < j, as R's ((A_ij s_i) s_j) (1 - r)
+        S = -(1 - r) * (A * s[:, None] * s[None, :])
     S[np.diag_indices_from(S)] += 1
     if core:
         Sinv = np.asfortranarray(S)

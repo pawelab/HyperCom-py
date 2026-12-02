@@ -23,6 +23,7 @@ except ImportError:
 from hypercom import buckets
 from hypercom import f2
 from hypercom import kernel_gpu
+from hypercom import screen_cpu
 
 STR = 128
 STC = 32
@@ -589,7 +590,7 @@ def screen_grids(layout, A, B, lig, rec, threads, order=None):
     G = len(lig)
     n = layout.n
     if G == 0:
-        return {nm: np.empty((n, 0)) for nm in kernel_gpu.BOUND_NAMES}
+        return {nm: np.empty((n, 0)) for nm in screen_cpu.NAMES}
     rows = cp.zeros((G, 3, n), dtype=cp.uint64)
     col3 = cp.zeros((G, 3 * n), dtype=cp.uint64)
     total = cp.zeros(G, dtype=cp.uint64)
@@ -598,7 +599,7 @@ def screen_grids(layout, A, B, lig, rec, threads, order=None):
         batch = GridBatch(store, layout, A, B, lig[b0:b1], rec[b0:b1], threads)
         screen_batch(store, batch, rows[b0:b1], col3[b0:b1], total[b0:b1])
         del batch
-    return dict(zip(kernel_gpu.BOUND_NAMES, kernel_gpu.finish(layout, "finish_bounds", (rows, col3, total, cp.asarray(layout.sizes),
+    return dict(zip(screen_cpu.NAMES, kernel_gpu.finish(layout, "finish_bounds", (rows, col3, total, cp.asarray(layout.sizes),
                                                                                        cp.asarray(layout.row_sample)), 4, G, order), strict=True))
 
 

@@ -44,7 +44,6 @@ PERMUTE_BYTES = 33
 CELL_BITS = 20
 SCREEN_BATCH = 8
 STATS = {"recount": 0, "big_buckets": 0}
-BOUND_NAMES = screen_cpu.NAMES
 ISSUES = "https://github.com/pawelab/HyperCom-py/issues"
 OUT_OF_MEMORY = ("the GPU has too little free memory for these grids; run with backend='cpu', or with a smaller memory_gb (memory mode "
                  "needs less), or split the cells into more samples (this changes the results: cells are compared only within their "
@@ -767,7 +766,7 @@ def screen_grids_gpu(layout, A, B, lig, rec, threads, key_parts=None, order=None
     G = len(lig)
     n = layout.n
     if G == 0:
-        return {nm: np.empty((n, 0)) for nm in BOUND_NAMES}
+        return {nm: np.empty((n, 0)) for nm in screen_cpu.NAMES}
     small = layout.total < 2 ** 32
     kargs = grid_key_args(layout, g, A, B, lig, rec, key_parts)
     cnt =cp.empty(buckets.IDS_MAX + 2, dtype=cp.uint32 if small else cp.uint64)
@@ -816,7 +815,7 @@ def screen_grids_gpu(layout, A, B, lig, rec, threads, key_parts=None, order=None
             rows[bad] = 0
             col3[bad] = 0
             screen([int(k) for k in bad], True)
-    return dict(zip(BOUND_NAMES, finish(layout, "finish_bounds", (rows, col3, total, cp.asarray(layout.sizes), cp.asarray(layout.row_sample)), 4,
+    return dict(zip(screen_cpu.NAMES, finish(layout, "finish_bounds", (rows, col3, total, cp.asarray(layout.sizes), cp.asarray(layout.row_sample)), 4,
                                   G, order), strict=True))
 
 

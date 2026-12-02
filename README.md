@@ -14,7 +14,7 @@ Python 3.10 or newer.
 
 | how | command | needs |
 |---|---|---|
-| a wheel from the [Releases page](https://github.com/pawelab/HyperCom-py/releases) (Windows, Linux, macOS) | `pip install hypercom-<version>-<tag>.whl` | nothing else |
+| a wheel from the [Releases page](https://github.com/pawelab/HyperCom-py/releases) (Windows, Linux, macOS) | `pip install hypercom-<version>-<tag>.whl` | the wheel of your Python: `cp310` for 3.10, `cp311` for 3.11, `cp312-abi3` for 3.12 or newer (`python --version` tells) |
 | from GitHub | `pip install "hypercom @ git+https://github.com/pawelab/HyperCom-py"` | a C++17 compiler (Visual Studio Build Tools on Windows, `build-essential` on Linux, Xcode command line tools on macOS) |
 | plots in the examples | `pip install scanpy` | |
 | the GPU backend (optional) | `pip install cupy-cuda12x` | an NVIDIA GPU of compute capability 8.0 or newer (RTX 30 series, A100 or newer) |
@@ -53,7 +53,8 @@ is in [docs/tutorial.md](docs/tutorial.md).
 
 | input | what it must be |
 |---|---|
-| counts | raw or log-normalized, **not scaled** (no negative values): HyperCom only uses whether a gene is above 0 in a cell. `run_scanpy` reads `layer=` if given, else `adata.raw` when X is scaled or holds only highly variable genes, else X |
+| counts | raw or log-normalized, **not scaled** (no negative values): HyperCom only uses whether a gene is above 0 in a cell (missing values count as 0, with a warning). `run_scanpy` reads `layer=` if given, else `adata.raw` when X is scaled or holds only highly variable genes (it says so), else X |
+| gene names | symbols of the species of `lrdb`, in its case (`Tgfb1` for mouse, `TGFB1` for human), not Ensembl IDs |
 | cell names | unique (when merging samples, prefix barcodes with the sample) and different from gene names |
 | `sample` | column of `adata.obs`; cells are compared only within their sample, so each sample needs 2 or more cells that express a ligand or receptor gene. Leave it out for one sample |
 | `group` | column of `adata.obs`, e.g. condition; feeds the purity term of the priority. Leave it out for one group |
@@ -78,7 +79,7 @@ Without a table of metadata, `hypercom.run(lrdb, counts)` takes counts as an Ann
 
 Time and memory grow with the square of the number of cells **per sample**: 1,000 cells take seconds, 20,000 cells in three
 samples about a minute on 16 CPU threads; a GPU is several times faster. Exact scoring needs about 20 bytes per pair of cells in
-the same sample, plus about 1 GB.
+the same sample, plus about 1.1 GB.
 
 ## Outputs
 
@@ -92,7 +93,8 @@ the same sample, plus about 1 GB.
 | `res.lrs` | `1.lrs.csv` | interactions whose genes are all expressed |
 | | `0.counts.h5ad`, `2.hyperedges.csv` | counts of the ligand and receptor genes; hyperedges |
 
-`run_scanpy` also stores the tables in `adata.uns["hypercom"]` (`adata.write_h5ad()` keeps them).
+`run_scanpy` also stores the tables in `adata.uns["hypercom"]` (`adata.write_h5ad()` keeps them), keyed by the weight as text:
+`adata.uns["hypercom"]["priority"]["1"]`.
 
 ## Coming from R
 
@@ -103,7 +105,7 @@ the same sample, plus about 1 GB.
 | `score_hypercom(res$infMat, res$metadata, ...)` | `res.score(...)` or `hypercom.score_hypercom(res.inf_mat, res.metadata, ...)` |
 | `generate_infMat()`, `infmat.method` | `generate_inf_mat()`, `inf_mat_method` |
 | `exact.priority`, `memory.gb` | `exact_priority`, `memory_gb` |
-| columns `p.adj`, `pct.min` | `p_adj`, `pct_min` |
+| column `p.adj` | `p_adj` |
 | `cellchat.mm.lrdb`, `alexanian2021.counts` | `load_lrdb("mouse")`, `load_example()` |
 | gene x cell counts | cell x gene (AnnData) |
 | files `.rds` | `.h5ad`, `.npz`, `.csv` |

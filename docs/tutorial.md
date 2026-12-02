@@ -33,6 +33,7 @@ HyperCom needs three inputs. Most failed runs come from one of them, so check th
 
 Also:
 
+- **Gene names must be symbols** of the database's species, in its case (`Tgfb1` mouse, `TGFB1` human), not Ensembl IDs.
 - **Cell names must be unique** and differ from gene names. When you merge samples, add the sample name to each barcode.
 - **Cells are compared only within their sample**, so each sample needs at least 2 cells that express a ligand or receptor gene.
 - Cells in the counts but not in the metadata are left out, with a warning.
@@ -175,7 +176,8 @@ ax.set_title(top["interaction"])
 plt.show()
 ```
 
-With scanpy, `sc.pl.umap(adata, color="top_hypercom")` draws the same plot.
+With scanpy, `sc.pl.umap(adata, color="top_hypercom", cmap="PuOr_r", vcenter=0)` draws the same plot (`vcenter=0` centres the
+colours, so senders and receivers get opposite colours).
 
 Split by condition: the number of cells with the strongest sender and receiver scores (top 10% of hypercom at each end) in each
 group. `res.metadata` comes from `generate_metadata`, which names the column given as `group` (here condition) `group`, and the one
@@ -255,13 +257,14 @@ Scoring the pairs takes almost all the time: hours on large data. As it goes, Hy
 earlier steps repeat (seconds) and scoring continues from the cache. Each scoring step that finds pairs in the cache says so, e.g.
 
 ```
-  Continuing from the cache in overview/6.priority/cache: 1042 of 1042 real pairs already screened
+  Continuing from the cache in overview/6.priority/cache: 297 of 1042 pairs already scored
 ```
 
 - **Same results** as a run that never stopped. Without `seed`, the run keeps the background pairs it drew before the stop.
 - **The cache is deleted** once the priority files are written.
-- **The cache is not used**, but moved to `cache.old` with a warning that says why, when the second call differs in its inputs or
-  options, or the cache is damaged. Rename `cache.old` back to continue the run it belongs to.
+- **The cache is kept for other `weights`, `seed` or `significance`:** the scores of the pairs do not depend on them.
+- **The cache is not used**, but moved to `cache.old` with a warning, when the second call has other counts, metadata, `sample`,
+  `group`, `r` or `lrdb` (another hypergraph), or the cache is damaged. Rename `cache.old` back to continue the run it belongs to.
 - `resume=False` turns the cache off. A run stopped in R cannot be continued in Python or the reverse.
 
 ## 6. Step by step: how HyperCom works

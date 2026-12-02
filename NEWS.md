@@ -18,4 +18,6 @@ First version of the Python port of the R package HyperCom (follows R HyperCom 0
   big data.
 * **Input checks before any file is written**, each saying what to do: transposed counts, scaled (negative) counts, a database of
   another species, duplicate cell or metadata row names, cells named like genes, text columns in a counts table, missing sample or
-  group labels, samples of one cell, and every argument (`seed`, `threads`, `layer`, `outdir`, ...).
+  group labels, samples of one cell, and every argument (`seed`, `threads`, `layer`, `outdir`, ...). Steps given each other's
+  objects (e.g. `adj` and `inf_mat` swapped) say so. Missing (NaN) counts count as 0, with a warning; gene names that look like
+  Ensembl IDs are named in the message or a warning; long lists in messages show their first 10 names.

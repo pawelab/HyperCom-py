@@ -5,10 +5,15 @@
 - **How:** cells and genes form a hypergraph; a random walk on it measures how strongly each cell reaches each gene.
 - **What it is:** the Python version of the R package [HyperCom](https://github.com/pawelab/HyperCom) (Moy and Przytycki, 2026,
   doi:10.64898/2026.09.30.755742), for AnnData / scanpy users. Same method, same results.
+- **Optional GPU acceleration:** on an NVIDIA GPU, scoring is about **10× faster** than on 16 CPU threads (11-17× on 20,000 cells,
+  [table](#options)). Python only; the same results as the CPU.
 
 Status: development version (0.2.0.dev0), not yet on PyPI.
 
 ## Install
+
+> **Using R?** Install the R package [HyperCom](https://github.com/pawelab/HyperCom#install) instead: the same method and results,
+> from a Seurat object, a SingleCellExperiment or a counts matrix. The GPU backend is in Python only.
 
 Python 3.10 or newer.
 
@@ -17,7 +22,7 @@ Python 3.10 or newer.
 | a wheel from the [Releases page](https://github.com/pawelab/HyperCom-py/releases) (Windows, Linux, macOS) | `pip install hypercom-<version>-<tag>.whl` | the wheel of your Python: `cp310` for 3.10, `cp311` for 3.11, `cp312-abi3` for 3.12 or newer (`python --version` tells) |
 | from GitHub | `pip install "hypercom @ git+https://github.com/pawelab/HyperCom-py"` | a C++17 compiler (Visual Studio Build Tools on Windows, `build-essential` on Linux, Xcode command line tools on macOS) |
 | scanpy (optional) | `pip install scanpy` | only for the plots and the 10x readers below: HyperCom itself reads an AnnData |
-| the GPU backend (optional) | `pip install "cupy-cuda12x[ctk]"` | an NVIDIA GPU of compute capability 8.0 or newer (RTX 30 series, A100 or newer) and its driver; no CUDA toolkit |
+| the GPU backend (optional, about 10× faster) | `pip install "cupy-cuda12x[ctk]"` | an NVIDIA GPU of compute capability 8.0 or newer (RTX 30 series, A100 or newer) and its driver; no CUDA toolkit |
 
 From a clone, `pip install ".[scanpy]"` or `pip install ".[gpu]"` adds the extras.
 
@@ -107,8 +112,17 @@ Without a table of metadata, `hypercom.run(lrdb, counts)` takes counts as an Ann
 | `backend` | `"auto"` | `"auto"` uses a GPU when CuPy finds one and the data is big enough; `"cpu"` or `"gpu"` to choose. Same results either way |
 
 Time and memory grow with the square of the number of cells **per sample**: 1,000 cells take seconds, 20,000 cells in three
-samples about a minute on 16 CPU threads; a GPU is several times faster. Exact scoring needs about 20 bytes per pair of cells in
-the same sample, plus about 1.1 GB.
+samples about a minute on 16 CPU threads. Exact scoring needs about 20 bytes per pair of cells in the same sample, plus about
+1.1 GB.
+
+| Scoring 20,000 cells | 16 CPU threads | GPU | speed-up |
+|---|---|---|---|
+| exact | 55 s | 4.1 s | 13× |
+| with p-values | 241 s | 22 s | 11× |
+| memory mode (less memory) | 79 s | 4.7 s | 17× |
+
+<sub>`prioritize_lr` on 104 ligand-receptor pairs (every 10th of the CellChat mouse pairs expressed) for 20,000 cells in three samples,
+resampled from a mouse single-cell dataset. Intel i9-12900K (16 threads) vs NVIDIA RTX 5070 Ti (16 GB); the same results on both.</sub>
 
 ## Outputs
 

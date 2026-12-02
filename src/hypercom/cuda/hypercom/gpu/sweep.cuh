@@ -861,8 +861,8 @@ extern "C" __global__ void sample_keys_f(GRID_ARGS, const i64 *sval, const i64 *
   }
 }
 
-// Memory mode's per-cell key parts on the GPU (f2.grid_keys without the block base): c1 = round_shift(fixlog52(a), sh), c2 =
-// round_shift(fixlog52(b) - lD52, sh); the network grid c1 = 0, c2 = kD
+// Memory mode's per-cell key parts on the GPU, as the host makes them but without the block base: c1 = round_shift(fixlog52(a),
+// sh), c2 = round_shift(fixlog52(b) - lD52, sh); the network grid c1 = 0, c2 = kD
 __device__ __forceinline__ i64 sw_round_shift(i64 v, int sh){
   return sh > 0 ? (v + ((i64) 1 << (sh - 1))) >> sh : v;
 }

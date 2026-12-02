@@ -51,7 +51,7 @@ void woodbury_z(const HSlots &H, const double *delta, const double *Cinv, const 
 void influence_block(const HSlots &H, const double *rs, const double *delta, const double *Z, double r, const int *rows, size_t nr,
                      const int *cols, size_t nc, int threads, double *out, hc::InterruptFn check);
 // Memory mode: the samples' blocks (sample_blocks_count), Λ's byte offsets (toff) and bytes (returned; the caller allocates
-// bytes + f2 SLACK, zeroed), then Λ's tiles and bases
+// bytes + memory_mode.SLACK, zeroed), then Λ's tiles and bases
 size_t sample_blocks_count(const int *sample, size_t n);
 size_t lambda_layout(const int *cell, size_t ncell, const int *sample, size_t N, double *toff, size_t ntoff);
 void influence_lambda(const HSlots &H, const double *rs, const double *delta, const double *Z, double r, const int *cell, size_t ncell,

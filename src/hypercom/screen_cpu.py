@@ -10,7 +10,7 @@ kept from one call to the next (keep_ids; release frees them): new memory is slo
 import numpy as np
 
 from hypercom import _core
-from hypercom import kernel_cpu
+from hypercom import score
 
 NAMES = ["sender_lo", "sender_hi", "receiver_lo", "receiver_hi"]
 
@@ -23,7 +23,7 @@ def id_budget(entries, tiles):
 
 def screen_blocks(layout, A, B, lig, rec, threads, keep_ids=False):
     """Bound the sender and receiver scores of many grids (exact blocks); four cell x grid arrays (Fortran order) in layout order"""
-    A, B, lig, rec = kernel_cpu.core_inputs(A, B, lig, rec)
+    A, B, lig, rec = score.core_inputs(A, B, lig, rec)
     out = [np.empty((layout.n, len(lig)), order="F") for _ in range(4)]
     _core.screen_blocks(layout.blocks, A, B, layout.sample_ids, lig, rec, threads, id_budget(layout.total, False), keep_ids, *out)
 

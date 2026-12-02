@@ -4,7 +4,7 @@ kernels, so the same scores and bounds bit for bit
 Exact scoring and memory mode (score_grids_gpu), per grid:
 1. Keys: each entry's order-preserving uint64 key (0 if skipped) into one array: from Q = (a b) / F of the influence blocks, with
    IEEE round-to-nearest multiply and divide (no fused multiply-add), or in memory mode from Λ's tiles and the per-cell key parts
-   (f2.grid_keys, made on the CPU).
+   (memory_mode.grid_keys, made on the CPU).
 2. Sort: the keys sorted in place with the permutation (thrust's stable sort by key); the skipped (0) come first, z of them.
 3. Rank and sum: each sorted key's min rank - 1 is the start of its run of equal keys minus z, added to its entry's row and column
    sums with integer atomics (any order gives the same sums; the counts come from step 1).
@@ -12,7 +12,7 @@ When the permutation does not fit (PERMUTE_BYTES per entry), the keys are sorted
 TC columns (sums and counts added up per row by each warp and per column by each thread, then atomics): each entry's key is made again and its min rank - 1 is its lower bound in the sorted keys minus z, found through fences (every
 FENCE-th sorted key, held in the L2 cache; a table over the top CELL_BITS bits of the key range gives the fences to search) and a
 window of FENCE keys.
-Only the integer sums come back; scores are divided on the CPU (kernel_cpu.rank_mean). Memory on the GPU: the influence blocks (8 B
+Only the integer sums come back; scores are divided on the CPU (score.rank_mean). Memory on the GPU: the influence blocks (8 B
 per entry) or Λ's tiles (3 B), the keys and permutation with the sort's buffers (PERMUTE_BYTES), or the keys and the
 sort's buffer (SEARCH_BYTES).
 
@@ -32,7 +32,7 @@ except ImportError:
     cp = None
 
 from hypercom import buckets
-from hypercom import kernel_cpu
+from hypercom import score
 from hypercom import screen_cpu
 
 MEMORY_FRACTION = 0.8
@@ -169,12 +169,12 @@ def memory_mode_on_card(sizes):
     the same). HYPERCOM_GPU_MEMORY_MODE=0 keeps exact mode"""
     if os.environ.get("HYPERCOM_GPU_MEMORY_MODE", "") == "0":
         return False
-    from hypercom import f2
+    from hypercom import memory_mode
     from hypercom import kernel_sweep
     sizes = np.asarray(sizes, dtype=np.int64)
-    tiles = -(-sizes // f2.TILE)
+    tiles = -(-sizes // memory_mode.TILE)
     f_bytes = 8 * int((sizes ** 2).sum())
-    lam_bytes = f2.TILE_BYTES * int((tiles * (tiles + 1) // 2).sum())
+    lam_bytes = memory_mode.TILE_BYTES * int((tiles * (tiles + 1) // 2).sum())
     room = gpu_budget() - kernel_sweep.RESERVE - 4 * kernel_sweep.chunk_bytes()
 
     return f_bytes > room and lam_bytes <= room
@@ -315,7 +315,7 @@ def key_args(g, a, b, net, c1, c2, sgn):
 
 def grid_key_args(layout, g, A, B, lig, rec, key_parts=None):
     """kargs(k): the key arguments of grid k (key_args): its column of A and row of B on the GPU (ones for the network grid, lig[k]
-    < 0), or in memory mode its per-cell key parts from key_parts(net, a, b) (f2.grid_keys) and the sign"""
+    < 0), or in memory mode its per-cell key parts from key_parts(net, a, b) (memory_mode.grid_keys) and the sign"""
     n = layout.n
     At = np.ascontiguousarray(A.T)
     Bc = np.ascontiguousarray(B)
@@ -625,7 +625,7 @@ def bucket_rank_grid(layout, g, w, ka, par, cb_gpu, cs_gpu, out=None, K_out=None
 
 
 def rank_sums_gpu(layout, A, B, lig, rec, permute=True, method=None, threads=16):
-    """Integer rank sums of every exact grid on the GPU, as kernel_cpu.rank_grids returns them; method "bucket" (bucket ranking, the
+    """Integer rank sums of every exact grid on the GPU, as the CPU kernel sums them (row sums, row counts, column sums, column counts); method "bucket" (bucket ranking, the
     default below 2^32 entries) or "sort" (a global sort, with the permutation or, permute=False, the fenced search)"""
     g = gpu_layout(layout)
     G = len(lig)
@@ -680,8 +680,8 @@ def score_grids_gpu(layout, A, B, lig, rec, threads, key_parts=None, order=None)
 
     `score_grids_gpu` returns the sender and receiver scores of a list of grids
 
-    This function takes the same arguments as kernel_cpu.score_grids_cpu and gives the same scores; in memory mode (a layout with
-    tiles) key_parts(net, a, b) gives each grid's per-cell key parts (f2.grid_keys). When the grids do not fit the GPU's memory it
+    This function takes the same arguments as score.score_grids_cpu and gives the same scores; in memory mode (a layout with
+    tiles) key_parts(net, a, b) gives each grid's per-cell key parts (memory_mode.grid_keys). When the grids do not fit the GPU's memory it
     scores them on the CPU, with a message.
 
     Args:
@@ -702,9 +702,9 @@ def score_grids_gpu(layout, A, B, lig, rec, threads, key_parts=None, order=None)
     if not ok:
         cpu_fallback(layout, need, "scoring")
         if layout.lam is not None:
-            from hypercom import f2
-            return in_order(f2.score_grids_lambda(layout, A, B, lig, rec, threads), order)
-        return in_order(kernel_cpu.score_grids_cpu(layout, A, B, lig, rec, threads), order)
+            from hypercom import memory_mode
+            return in_order(memory_mode.score_grids_lambda(layout, A, B, lig, rec, threads), order)
+        return in_order(score.score_grids_cpu(layout, A, B, lig, rec, threads), order)
     g = gpu_layout(layout)
     G = len(lig)
     n = layout.n
@@ -730,14 +730,14 @@ def score_grids_gpu(layout, A, B, lig, rec, threads, key_parts=None, order=None)
     for k in range(G):
         rs, rc, cs, cc, K = rank_grid_gpu(layout, g, kargs(k), permute)
         denom = np.float64(K - 1)
-        sender[:, k] = kernel_cpu.rank_mean(rs, rc, denom)
-        receiver[:, k] = kernel_cpu.rank_mean(cs, cc, denom)
+        sender[:, k] = score.rank_mean(rs, rc, denom)
+        receiver[:, k] = score.rank_mean(cs, cc, denom)
 
     return in_order((sender, receiver), order)
 
 
 def screen_grids_gpu(layout, A, B, lig, rec, threads, key_parts=None, order=None):
-    """Bound the sender and receiver scores of many grids on the GPU, as screen_cpu.screen_blocks (or f2.screen_lambda in memory mode,
+    """Bound the sender and receiver scores of many grids on the GPU, as screen_cpu.screen_blocks (or memory_mode.screen_lambda in memory mode,
     with key_parts) bounds them; four cell x grid arrays in layout order
 
     Bucket tables one batch ahead on CPU threads (table_batches). Per grid (fewer than 2^32 entries): bucket counts in shared memory
@@ -747,20 +747,20 @@ def screen_grids_gpu(layout, A, B, lig, rec, threads, key_parts=None, order=None
     """
     if sweeps(layout, SCREEN_BYTES):
         if layout.lam is not None:
-            from hypercom import f2
-            f2.check_tiles(A, B, layout.lam.entries)
+            from hypercom import memory_mode
+            memory_mode.check_tiles(A, B, layout.lam.entries)
         from hypercom import kernel_sweep
         return kernel_sweep.screen_grids(layout, A, B, lig, rec, threads, order)
     ok, need = fits(layout, SCREEN_BYTES)
     if not ok:
         cpu_fallback(layout, need, "screening")
         if layout.lam is not None:
-            from hypercom import f2
-            return in_order(f2.screen_lambda(layout, A, B, lig, rec, threads), order)
+            from hypercom import memory_mode
+            return in_order(memory_mode.screen_lambda(layout, A, B, lig, rec, threads), order)
         return in_order(screen_cpu.screen_blocks(layout, A, B, lig, rec, threads), order)
     if layout.lam is not None:
-        from hypercom import f2
-        f2.check_tiles(A, B, layout.lam.entries)
+        from hypercom import memory_mode
+        memory_mode.check_tiles(A, B, layout.lam.entries)
     mod = module()
     g = gpu_layout(layout)
     G = len(lig)

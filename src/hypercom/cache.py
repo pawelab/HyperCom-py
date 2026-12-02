@@ -4,7 +4,7 @@ stopped run continues where it stopped
 As the R package's R/cache.R, in files Python reads without pickle (npz): fingerprint.npz (format, version, kernel, kind of influence
 matrix, node names, the metadata's cell / sample / group, adjacency and influence values between 16 spread nodes, run token),
 background.npz, terms.npz, bounds.npz. Files are written as .tmp and renamed. A cache from other inputs, another kernel or another
-version, or a damaged one, is moved to <dir>.old with a warning; a failed write warns and the run goes on without the cache.
+version, or a damaged one, is moved to <folder>.old with a warning; a failed write warns and the run goes on without the cache.
 R and Python caches do not mix.
 """
 import os
@@ -23,8 +23,8 @@ FILES = ["fingerprint.npz", "background.npz", "terms.npz", "bounds.npz"]
 class Cache:
     """An open cache: its folder, fingerprint, the terms (dataframe by pair key), bounds (lo, hi dataframes) and background"""
 
-    def __init__(self, dir, fingerprint, terms=None, bounds=None, background=None):
-        self.dir = dir
+    def __init__(self, folder, fingerprint, terms=None, bounds=None, background=None):
+        self.folder = folder
         self.fingerprint = fingerprint
         self.terms = terms
         self.bounds = bounds
@@ -68,9 +68,9 @@ class Cache:
         if done:
             token = self.fingerprint["token"]
             if what == "terms":
-                done = write_file(self.dir, "terms.npz", token=token, keys=np.asarray(x.index, dtype=str), terms=x.to_numpy())
+                done = write_file(self.folder, "terms.npz", token=token, keys=np.asarray(x.index, dtype=str), terms=x.to_numpy())
             else:
-                done = write_file(self.dir, "bounds.npz", token=token, keys=np.asarray(x["lo"].index, dtype=str), lo=x["lo"].to_numpy(),
+                done = write_file(self.folder, "bounds.npz", token=token, keys=np.asarray(x["lo"].index, dtype=str), lo=x["lo"].to_numpy(),
                                   hi=x["hi"].to_numpy())
         if done:
             setattr(self, what, x)
@@ -80,11 +80,11 @@ class Cache:
         return done
 
     def save(self):
-        os.makedirs(self.dir, exist_ok=True)
-        done = write_file(self.dir, "fingerprint.npz", **self.fingerprint)
+        os.makedirs(self.folder, exist_ok=True)
+        done = write_file(self.folder, "fingerprint.npz", **self.fingerprint)
         if done and self.background is not None:
             bg = self.background
-            done = write_file(self.dir, "background.npz", columns=np.asarray(bg.columns, dtype=str),
+            done = write_file(self.folder, "background.npz", columns=np.asarray(bg.columns, dtype=str),
                               values=bg.to_numpy(dtype=str))
 
         return done
@@ -129,11 +129,11 @@ def cache_mismatch(old, new):
     return "was made from other inputs, or is damaged,"
 
 
-def open_cache(dir, adj, inf_mat, metadata, kernel_type="exact"):
+def open_cache(folder, adj, inf_mat, metadata, kernel_type="exact"):
     """Open the cache of a run: reuse what a run of the same inputs saved, else move it aside
 
     Args:
-        dir: A string naming the cache folder
+        folder: A string naming the cache folder
         adj: An Adjacency
         inf_mat: An Influence or DenseInfluence
         metadata: A dataframe from generate_metadata
@@ -143,45 +143,45 @@ def open_cache(dir, adj, inf_mat, metadata, kernel_type="exact"):
     """
     fingerprint = cache_fingerprint(adj, inf_mat, metadata, kernel_type)
     for name in FILES:
-        remove(os.path.join(dir, name + ".tmp"))
-    old = read_file(dir, "fingerprint.npz")
+        remove(os.path.join(folder, name + ".tmp"))
+    old = read_file(folder, "fingerprint.npz")
     terms = bounds = background = None
     if same_fingerprint(old, fingerprint):
         token = str(old["token"])
         fingerprint["token"] = np.str_(token)
-        saved = read_file(dir, "terms.npz")
+        saved = read_file(folder, "terms.npz")
         if saved is not None and str(saved.get("token")) == token:
             terms = pd.DataFrame(saved["terms"], index=saved["keys"])
-        saved = read_file(dir, "bounds.npz")
+        saved = read_file(folder, "bounds.npz")
         if saved is not None and str(saved.get("token")) == token:
             bounds = {"lo": pd.DataFrame(saved["lo"], index=saved["keys"]), "hi": pd.DataFrame(saved["hi"], index=saved["keys"])}
-        saved = read_file(dir, "background.npz")
+        saved = read_file(folder, "background.npz")
         if saved is not None:
             background = pd.DataFrame(saved["values"], columns=saved["columns"])
     else:
         fingerprint["token"] = np.str_(f"{os.getpid()}-{time.time():.17g}")
-        if any(os.path.exists(os.path.join(dir, name)) for name in FILES):
-            aside = dir.rstrip("/\\") + ".old"
+        if any(os.path.exists(os.path.join(folder, name)) for name in FILES):
+            aside = folder.rstrip("/\\") + ".old"
             shutil.rmtree(aside, ignore_errors=True)
             try:
-                os.replace(dir, aside)
+                os.replace(folder, aside)
             except OSError:
                 for name in FILES:
-                    remove(os.path.join(dir, name))
+                    remove(os.path.join(folder, name))
                 aside = None
-            utils.warn(f"the cache in {dir} {cache_mismatch(old, fingerprint)} and is not used"
+            utils.warn(f"the cache in {folder} {cache_mismatch(old, fingerprint)} and is not used"
                        + (f"; it is moved to {aside} (rename it back to continue the run it belongs to)" if aside else ""))
 
-    return Cache(dir, fingerprint, terms, bounds, background)
+    return Cache(folder, fingerprint, terms, bounds, background)
 
 
-def close_cache(dir):
+def close_cache(folder):
     """Remove the cache's files, and its folder when nothing else is in it"""
     for name in FILES:
-        remove(os.path.join(dir, name))
-        remove(os.path.join(dir, name + ".tmp"))
-    if os.path.isdir(dir) and len(os.listdir(dir)) == 0:
-        shutil.rmtree(dir, ignore_errors=True)
+        remove(os.path.join(folder, name))
+        remove(os.path.join(folder, name + ".tmp"))
+    if os.path.isdir(folder) and len(os.listdir(folder)) == 0:
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 def remove(f):
@@ -191,8 +191,8 @@ def remove(f):
         pass
 
 
-def read_file(dir, name):
-    f = os.path.join(dir, name)
+def read_file(folder, name):
+    f = os.path.join(folder, name)
     if not os.path.exists(f):
         return None
     try:
@@ -202,8 +202,8 @@ def read_file(dir, name):
         return None
 
 
-def write_file(dir, name, **arrays):
-    f = os.path.join(dir, name)
+def write_file(folder, name, **arrays):
+    f = os.path.join(folder, name)
     tmp = f + ".tmp"
     try:
         with open(tmp, "wb") as fh:

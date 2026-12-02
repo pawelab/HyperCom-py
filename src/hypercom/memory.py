@@ -23,8 +23,8 @@ BASE_BYTES = 2.0 ** 30
 class Kernel:
     """The grid kernels of a run: type ("exact" or "memory"), the bytes they need, memory mode's passes and its tiles once made"""
 
-    def __init__(self, type, need):
-        self.type = type
+    def __init__(self, kind, need):
+        self.type = kind
         self.need = need
         self.passes = MEMORY_PASSES
         self.lam = None
@@ -194,27 +194,27 @@ def choose_kernel(inf_mat, metadata, memory_gb=None, verbose=False, backend="cpu
         A Kernel
     """
     from hypercom import influence
-    from hypercom import f2
+    from hypercom import memory_mode
     samples = metadata["sample"].astype(object)
     sizes = samples[samples != "gene"].value_counts().to_numpy()
     K = cell_pairs(sizes)
     need = kernel_memory(K)
     factored = isinstance(inf_mat, influence.Influence)
-    kernel = Kernel(kernel_type(K, memory_gb, factored), 0.0)
+    kern = Kernel(kernel_type(K, memory_gb, factored), 0.0)
     card = False
-    if kernel.type == "exact" and factored and backend != "cpu":
+    if kern.type == "exact" and factored and backend != "cpu":
         from hypercom import kernel_gpu
-        card = kernel_gpu.memory_mode_on_card(sizes) and f2.is_connected(inf_mat)
+        card = kernel_gpu.memory_mode_on_card(sizes) and memory_mode.is_connected(inf_mat)
         if card:
-            kernel.type = "memory"
-    kernel.need = need[kernel.type]
-    kernel.verbose = verbose
-    if kernel.type == "memory":
-        f2.check_connected(inf_mat, need["exact"])
+            kern.type = "memory"
+    kern.need = need[kern.type]
+    kern.verbose = verbose
+    if kern.type == "memory":
+        memory_mode.check_connected(inf_mat, need["exact"])
     if verbose:
-        print(f"Scoring needs at most about {format_gb(kernel.need)} of memory"
-              + (f" (memory mode; exact scoring would need {format_gb(need['exact'])})" if kernel.type == "memory" else "")
+        print(f"Scoring needs at most about {format_gb(kern.need)} of memory"
+              + (f" (memory mode; exact scoring would need {format_gb(need['exact'])})" if kern.type == "memory" else "")
               + (": memory mode fits on the GPU, exact scoring would stream from host memory (exact_priority=True scores every pair "
                  "fully)" if card else ""))
 
-    return kernel
+    return kern

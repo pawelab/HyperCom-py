@@ -1,5 +1,5 @@
 """Screening for prioritize_lr with p-values: bounds of the priorities of background and real pairs from one screening pass over their
-grids (screen_cpu, or f2 in memory mode), so that only the pairs whose priority could fall on either side of another pair's are
+grids (screen_cpu, or memory_mode in memory mode), so that only the pairs whose priority could fall on either side of another pair's are
 scored exactly. The p-values and the order are those of scoring every pair exactly. As the R package's R/screen.R.
 """
 import numpy as np
@@ -34,8 +34,8 @@ def screen_grids(inf_mat, layout, ligands, receptors, threads=1, backend="cpu", 
         raise utils.internal_error("screen_grids given the network grid, which is scored, not screened")
     A, B, lig, rec = inputs if inputs is not None else score.grid_inputs(inf_mat, layout, ligands, receptors)
     if layout.lam is not None:
-        from hypercom import f2
-        sb = f2.screen_lambda(layout, A, B, lig, rec, threads, backend, keep_ids)
+        from hypercom import memory_mode
+        sb = memory_mode.screen_lambda(layout, A, B, lig, rec, threads, backend, keep_ids)
     elif score.gpu_for(backend, layout):
         from hypercom import kernel_gpu
         return kernel_gpu.screen_grids_gpu(layout, A, B, lig, rec, threads, order=layout.order)

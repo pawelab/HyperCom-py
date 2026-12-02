@@ -1,9 +1,19 @@
-"""Cell scores: sender and receiver scores of cell grids (exact, or memory mode on log-domain keys) and the HyperCom score of a pair"""
+"""Cell scores: sender and receiver scores of cell grids (exact, or memory mode on log-domain keys) and the HyperCom score of a pair
+
+The grid kernel on the CPU: for a ligand l and one receptor subunit r the grid is Q[i, j] = (F[i, l] * F[r, j]) / F[i, j] over the
+cells of one sample (F the influence matrix; Q = F for the network score). The diagonal, zeros and NaN are skipped. The K remaining
+entries of all samples are ranked together, percent rank (min rank - 1) / (K - 1); a cell's sender score is the mean over its row, its
+receiver score the mean over its column, each as its exact integer rank sum divided once.
+
+The kernel is the R package's, from the shared C++ core (hypercom._core; hypercom-core, vendored in csrc/core and in R's src/core):
+the same source, so the same scores bit for bit as R on the same computer. It takes A and B in R's column-major (Fortran) order,
+int32 sample ids from 1 and gene columns, and fills cell x grid arrays.
+"""
 import numpy as np
 import pandas as pd
 
-from hypercom import kernel
-from hypercom import kernel_cpu
+from hypercom import _core
+from hypercom import memory
 from hypercom import metadata as metadata_step
 from hypercom import utils
 
@@ -92,7 +102,7 @@ def grid_cells(inf_mat, metadata):
     order = by_node[np.argsort(codes[by_node], kind="stable")]
     sizes = np.bincount(codes, minlength=n_samples)
     sizes = sizes[sizes > 0]
-    kernel.check_cell_pairs(sizes)
+    memory.check_cell_pairs(sizes)
 
     layout = GridLayout(cells[order], node_idx[order], codes[order], sizes)
     layout.order = np.empty(len(order), dtype=np.int64)
@@ -111,7 +121,7 @@ def make_layout(inf_mat, metadata, threads=1, kern=None, backend="cpu"):
         inf_mat: An Influence or DenseInfluence
         metadata: A dataframe from generate_metadata
         threads: An integer number of threads
-        kern: A Kernel from kernel.choose_kernel, or None for the exact kernels
+        kern: A Kernel from memory.choose_kernel, or None for the exact kernels
         backend: A string, "cpu", "gpu" or "auto": memory mode's tiles are made on the GPU when the grids go there (gpu_for)
     Returns:
         A GridLayout
@@ -121,14 +131,14 @@ def make_layout(inf_mat, metadata, threads=1, kern=None, backend="cpu"):
     layout.verbose = kern is not None and kern.verbose
     sweep = gpu_for(backend, layout) and gpu_sweeps(inf_mat, layout, "lambda" if kern is not None and kern.type == "memory" else "blocks")
     if kern is not None and kern.type == "memory":
-        from hypercom import f2
+        from hypercom import memory_mode
         if kern.lam is None:
             if sweep:
-                kern.lam = f2.lambda_shell(inf_mat, layout)
+                kern.lam = memory_mode.lambda_shell(inf_mat, layout)
             elif gpu_for(backend, layout) and gpu_builds(inf_mat, layout, "lambda"):
-                kern.lam = f2.lambda_blocks_gpu(inf_mat, layout)
+                kern.lam = memory_mode.lambda_blocks_gpu(inf_mat, layout)
             else:
-                kern.lam = f2.lambda_blocks(inf_mat, layout, threads)
+                kern.lam = memory_mode.lambda_blocks(inf_mat, layout, threads)
         layout.lam = kern.lam
         layout.passes = kern.passes
         layout.use_sweep = kern.lam.shell
@@ -201,7 +211,7 @@ def score_grids(inf_mat, layout, ligands, receptors, threads=1, backend="cpu", i
     This function takes an influence matrix, a GridLayout and lists of ligands and receptor subunits. For each pair it ranks all
     entries of the within-sample cell x cell grids together and averages the percent ranks of each cell as sender and as receiver.
     A pair with ligand and receptor None gives the network score. In memory mode (a layout with tiles) the entries are ranked by
-    their log-domain integer keys (f2).
+    their log-domain integer keys (memory_mode).
 
     Args:
         inf_mat: An Influence or DenseInfluence
@@ -215,15 +225,65 @@ def score_grids(inf_mat, layout, ligands, receptors, threads=1, backend="cpu", i
     """
     A, B, lig, rec = inputs if inputs is not None else grid_inputs(inf_mat, layout, ligands, receptors)
     if layout.lam is not None:
-        from hypercom import f2
-        sender, receiver = f2.score_grids_lambda(layout, A, B, lig, rec, threads, backend)
+        from hypercom import memory_mode
+        sender, receiver = memory_mode.score_grids_lambda(layout, A, B, lig, rec, threads, backend)
     elif gpu_for(backend, layout):
         from hypercom import kernel_gpu
         return kernel_gpu.score_grids_gpu(layout, A, B, lig, rec, threads, order=layout.order)
     else:
-        sender, receiver = kernel_cpu.score_grids_cpu(layout, A, B, lig, rec, threads)
+        sender, receiver = score_grids_cpu(layout, A, B, lig, rec, threads)
 
     return sender[layout.order], receiver[layout.order]
+
+
+def rank_mean(rank_sum, count, denom):
+    """Divide exact rank sums once, as the R package does
+
+    `rank_mean` returns each score as one correctly rounded division of its integer rank sum by count x (K - 1)
+
+    This function takes the integer sums of (min rank - 1), the valid entries counted and K - 1, and returns sum / (count x (K - 1)):
+    both operands are exact while count x K < 2^53, so the score is the same on every computer and equal to R's (src/core/grid_sums.h).
+    No valid entry gives NaN. The GPU backend divides its sums with it.
+
+    Args:
+        rank_sum: An int64 array of rank sums
+        count: An int64 array of valid entries
+        denom: A float64, the grid's valid entries minus 1
+    Returns:
+        A float64 array of scores
+    """
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return rank_sum.astype(np.float64) / (count.astype(np.float64) * denom)
+
+
+def core_inputs(A, B, lig, rec):
+    """A and B in Fortran order (no copy when they are) and the int32 gene columns the core takes"""
+    return (np.asfortranarray(A, dtype=np.float64), np.asfortranarray(B, dtype=np.float64), np.ascontiguousarray(lig, dtype=np.int32),
+            np.ascontiguousarray(rec, dtype=np.int32))
+
+
+def score_grids_cpu(layout, A, B, lig, rec, threads, passes=1):
+    """Score many grids on the CPU
+
+    `score_grids_cpu` returns the sender and receiver scores of a list of grids
+
+    Args:
+        layout: A GridLayout from make_layout
+        A: A float64 cell x ligand array in layout order
+        B: A float64 receptor x cell array in layout order
+        lig: An integer array of the column of A of each grid, -1 for the network score
+        rec: An integer array of the row of B of each grid, -1 for the network score
+        threads: An integer number of threads
+        passes: An integer number of passes for a big grid on several threads (the same scores at any)
+    Returns:
+        A tuple of two float64 cell x grid arrays (Fortran order), sender and receiver, in layout order
+    """
+    A, B, lig, rec = core_inputs(A, B, lig, rec)
+    sender = np.zeros((layout.n, len(lig)), order="F")
+    receiver = np.zeros((layout.n, len(lig)), order="F")
+    _core.score_blocks(layout.blocks, A, B, layout.sample_ids, lig, rec, threads, passes, sender, receiver)
+
+    return sender, receiver
 
 
 def average_scores(sender, receiver, cols):
@@ -279,7 +339,7 @@ def score_hypercom(inf_mat, metadata, ligand=None, receptors=None, threads=None,
     influence.check_inf_mat(inf_mat)
     threads = utils.get_threads(threads)
     metadata_step.check_metadata(metadata)
-    kernel.check_memory(memory_gb)
+    memory.check_memory(memory_gb)
     utils.check_flag(verbose, "verbose")
     backend = choose_backend(backend)
     if (ligand is None) != (receptors is None):
@@ -290,7 +350,7 @@ def score_hypercom(inf_mat, metadata, ligand=None, receptors=None, threads=None,
         receptors = [receptors]
     if receptors is not None and len(receptors) == 0:
         raise ValueError("receptors must name at least one gene")
-    kern = kernel.choose_kernel(inf_mat, metadata, memory_gb, verbose, backend)
+    kern = memory.choose_kernel(inf_mat, metadata, memory_gb, verbose, backend)
     layout = make_layout(inf_mat, metadata, threads, kern, backend)
     if ligand is None:
         sender, receiver = score_grids(inf_mat, layout, [None], [None], threads, backend)

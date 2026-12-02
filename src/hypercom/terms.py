@@ -12,12 +12,12 @@ import numpy as np
 import pandas as pd
 
 from hypercom import _core
-from hypercom import kernel
+from hypercom import memory
 from hypercom import score
 
 TERMS = ["frac", "pct_min", "max", "balance", "purity"]
-CACHE_BUDGET = kernel.CORE["cache_budget"]
-GRID_ENTRY_BYTES = kernel.CORE["grid_entry_bytes"]
+CACHE_BUDGET = memory.CORE["cache_budget"]
+GRID_ENTRY_BYTES = memory.CORE["grid_entry_bytes"]
 
 
 def r_mean(x):
@@ -204,7 +204,7 @@ def batch_pairs(ligands, receptors, size):
 def batch_size(threads, cells, sample_sizes, n_grids, nbytes=16):
     """Grids per kernel call: at least one per thread, at most about 64 MB of cell scores, and about 20 batches or more for big grids"""
     size = max(threads, min(max(256, 32 * threads), (1 << 26) // (nbytes * cells)))
-    if GRID_ENTRY_BYTES * kernel.cell_pairs(sample_sizes) > CACHE_BUDGET:
+    if GRID_ENTRY_BYTES * memory.cell_pairs(sample_sizes) > CACHE_BUDGET:
         size = max(threads, min(size, -(-n_grids // 20)))
 
     return int(size)
@@ -317,7 +317,7 @@ def pair_terms(lrs, run, cached=None, bounds=False, label="real", verbose=False)
             out[p][done] = store[p].to_numpy()[hit[done]]
         other = {p: m.loc[~m.index.isin(keys)] for p, m in store.items()}
         if verbose and done.any():
-            print(f"  Continuing from the cache in {cached.dir}: {int(done.sum())} of {len(lrs)} "
+            print(f"  Continuing from the cache in {cached.folder}: {int(done.sum())} of {len(lrs)} "
                   + pairs_done.replace("pairs ", "pairs already ", 1))
     todo = np.flatnonzero(~done)
 

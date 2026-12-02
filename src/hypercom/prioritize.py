@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 
 from hypercom import influence
-from hypercom import kernel
+from hypercom import memory
 from hypercom import metadata as metadata_step
 from hypercom import preprocess
 from hypercom import score
@@ -163,7 +163,7 @@ def prioritize_lr(lrs: pd.DataFrame, adj, inf_mat, metadata: pd.DataFrame, *, we
     seed = check_seed(seed)
     for flag, name in [(significance, "significance"), (exact_priority, "exact_priority"), (resume, "resume"), (verbose, "verbose")]:
         utils.check_flag(flag, name)
-    kernel.check_memory(memory_gb)
+    memory.check_memory(memory_gb)
     utils.check_outdir(outdir)
     influence.check_inf_mat(inf_mat, adj)
     metadata_step.check_metadata(metadata, significance)
@@ -189,7 +189,7 @@ def rank_pairs(lrs, adj, inf_mat, metadata, weights, significance, seed, exact_p
     from hypercom import cache as cache_step
     from hypercom import screen
 
-    kern = kernel.choose_kernel(inf_mat, metadata, memory_gb, verbose, backend)
+    kern = memory.choose_kernel(inf_mat, metadata, memory_gb, verbose, backend)
     cached = None
     if resume and outdir is not None:
         cached = cache_step.open_cache(os.path.join(outdir, "cache"), adj, inf_mat, metadata, kern.type)
@@ -239,6 +239,6 @@ def rank_pairs(lrs, adj, inf_mat, metadata, weights, significance, seed, exact_p
                   + (f", written to {outfile}" if outfile else ""))
         results[weight] = current
     if cached is not None:
-        cache_step.close_cache(cached.dir)
+        cache_step.close_cache(cached.folder)
 
     return results

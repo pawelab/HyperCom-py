@@ -12,7 +12,7 @@ import pandas as pd
 
 from hypercom import hypergraph
 from hypercom import influence
-from hypercom import kernel
+from hypercom import memory
 from hypercom import metadata as metadata_step
 from hypercom import preprocess
 from hypercom import prioritize as prioritize_step
@@ -53,7 +53,7 @@ def check_run_cells(X, cells, metadata, sample, group, memory_gb, inf_mat_method
     group_vals = metadata_step.label_values(rows, group, "none")
     metadata_step.check_labels(sample_vals, group_vals)
     factored = inf_mat_method == "woodbury" and interactions < len(expressing)
-    kernel.kernel_type(kernel.cell_pairs(pd.Series(sample_vals).value_counts().to_numpy()), memory_gb, factored)
+    memory.kernel_type(memory.cell_pairs(pd.Series(sample_vals).value_counts().to_numpy()), memory_gb, factored)
 
 
 def check_graph_samples(graph_cells, metadata, sample):
@@ -144,7 +144,7 @@ def run(lrdb: pd.DataFrame, counts, metadata: pd.DataFrame | None = None, *, sam
     for flag, name in [(significance, "significance"), (exact_priority, "exact_priority"), (resume, "resume"),
                        (prioritize, "prioritize"), (verbose, "verbose")]:
         utils.check_flag(flag, name)
-    kernel.check_memory(memory_gb)
+    memory.check_memory(memory_gb)
     utils.check_outdir(outdir)
     influence.check_restart(r)
     inf_mat_method = influence.check_method(inf_mat_method, "inf_mat_method")

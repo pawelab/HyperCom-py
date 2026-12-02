@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 import hypercom
-from hypercom import kernel
+from hypercom import memory
 from hypercom import score
 from hypercom import screen
 from hypercom import terms
@@ -69,7 +69,7 @@ def test_significance(fixture_steps, background, memory_gb, prefix, kwargs):
 
 
 def run_inputs(steps, kern=None):
-    return terms.RunInputs(steps["adj"], steps["inf_mat"], steps["metadata"], 2, kern or kernel.Kernel("exact", 0), "cpu")
+    return terms.RunInputs(steps["adj"], steps["inf_mat"], steps["metadata"], 2, kern or memory.Kernel("exact", 0), "cpu")
 
 
 @pytest.mark.parametrize("which", ["real", "background"])
@@ -83,7 +83,7 @@ def test_terms(fixture_steps, background, which):
 
 @pytest.mark.parametrize("which", ["real", "background", "memory_real"])
 def test_term_bounds(fixture_steps, background, memory_gb, which):
-    kern = kernel.choose_kernel(fixture_steps["inf_mat"], fixture_steps["metadata"], memory_gb) if which == "memory_real" else None
+    kern = memory.choose_kernel(fixture_steps["inf_mat"], fixture_steps["metadata"], memory_gb) if which == "memory_real" else None
     lrs = background if which == "background" else fixture_steps["lrs"]
     got = terms.pair_terms(lrs, run_inputs(fixture_steps, kern), bounds=True)
     want = read_table(os.path.join(FIXTURE032, f"{'memory_' if kern else ''}bounds_{which.replace('memory_', '')}.csv"))
@@ -96,7 +96,7 @@ def test_term_bounds(fixture_steps, background, memory_gb, which):
 
 @pytest.mark.parametrize("mode", ["exact", "memory"])
 def test_screen_grids(fixture_steps, memory_gb, mode):
-    kern = kernel.choose_kernel(fixture_steps["inf_mat"], fixture_steps["metadata"], memory_gb if mode == "memory" else None)
+    kern = memory.choose_kernel(fixture_steps["inf_mat"], fixture_steps["metadata"], memory_gb if mode == "memory" else None)
     layout = score.make_layout(fixture_steps["inf_mat"], fixture_steps["metadata"], 2, kern)
     got = screen.screen_grids(fixture_steps["inf_mat"], layout, *GRIDS, threads=2)
     for k, v in got.items():
@@ -105,7 +105,7 @@ def test_screen_grids(fixture_steps, memory_gb, mode):
 
 
 def test_memory_tiles(fixture_steps, memory_gb):
-    kern = kernel.choose_kernel(fixture_steps["inf_mat"], fixture_steps["metadata"], memory_gb)
+    kern = memory.choose_kernel(fixture_steps["inf_mat"], fixture_steps["metadata"], memory_gb)
     assert kern.type == "memory"
     lam = score.make_layout(fixture_steps["inf_mat"], fixture_steps["metadata"], 2, kern).lam
     assert np.array_equal(lam.bytes, np.fromfile(os.path.join(FIXTURE032, "lambda_bytes.bin"), dtype=np.uint8))

@@ -1,6 +1,6 @@
 """Memory mode: log-domain integer keys of grid entries, Λ = -ln F of the within-sample blocks in tiles, and the kernels on them
 
-As the R package's src/f2.h, the memory-mode parts of src/influence.cpp, src/score_grids.cpp and src/screen_grids.cpp. A key
+As the R package's memory mode (the shared core's f2.h, R's src/influence.cpp, src/score_grids.cpp and src/screen_grids.cpp). A key
 orders ln(a b / F) as an integer made from integers only (fixlog52: 2^52 ln x by 54 squarings of the mantissa, 128-bit products),
 so it has R's bits on every computer: a grid entry's key is A[i] + B'[j] + Λ[i, j] (the network grid: ln D[j] - Λ[i, j], the order
 of F), A = fix(ln a), B' = fix(ln b - ln D), Λ = -(ln(F[i, j] / D[j]) + ln(F[j, i] / D[i])) / 2 rounded at 2^-44, stored as 6-byte
@@ -9,7 +9,7 @@ diagonal is skipped. Scores are within ~1e-11 of the exact kernel's, and equal t
 
 Ranking and screening: the R package's kernels from the shared C++ core (hypercom._core; src/core/score.h, screen.h) on these keys,
 in ranges of buckets one after the other, each entry's bucket recomputed at each pass (the same integer rank sums at any number of
-passes): always kernel.MEMORY_PASSES (3), as R. Memory: the tiles (3 B per within-sample cell pair) plus 6-byte key slots for a
+passes): always memory.MEMORY_PASSES (3), as R. Memory: the tiles (3 B per within-sample cell pair) plus 6-byte key slots for a
 passes-th of the pairs.
 """
 import numpy as np
@@ -17,16 +17,15 @@ import scipy.sparse
 import scipy.sparse.csgraph
 
 from hypercom import _core
-from hypercom import kernel
-from hypercom import kernel_cpu
+from hypercom import memory
 from hypercom import score
 from hypercom import screen_cpu
 
-KEY_BITS = kernel.KEY_BITS
+KEY_BITS = memory.KEY_BITS
 TILE = 8
 TILE_BYTES = 6 * TILE * TILE
 SLACK = 8
-PASSES = kernel.MEMORY_PASSES
+PASSES = memory.MEMORY_PASSES
 
 
 def fixlog_array(x):
@@ -92,7 +91,7 @@ def lambda_blocks(inf_mat, layout, threads=1, p=KEY_BITS):
     Returns:
         A Lambda
     """
-    kernel.check_cell_pairs(layout.sizes)
+    memory.check_cell_pairs(layout.sizes)
     cell = np.ascontiguousarray(layout.node_idx, dtype=np.int32)
     toff = np.zeros(len(layout.sizes))
     total = _core.lambda_layout(cell, layout.sample_ids, len(inf_mat.nodes), toff)
@@ -104,17 +103,17 @@ def lambda_blocks(inf_mat, layout, threads=1, p=KEY_BITS):
     toff = toff.astype(np.int64)
     D = inf_mat.rs[layout.node_idx].astype(np.float64)
 
-    return Lambda(buf, base, toff, D, p, kernel.cell_pairs(layout.sizes))
+    return Lambda(buf, base, toff, D, p, memory.cell_pairs(layout.sizes))
 
 
 def lambda_shell(inf_mat, layout, p=KEY_BITS):
     """The Lambda of a layout whose tiles the GPU makes in chunks when it sweeps them (kernel_sweep): the cells' row sums and their
     logs, no tiles here"""
-    kernel.check_cell_pairs(layout.sizes)
+    memory.check_cell_pairs(layout.sizes)
     D = np.asarray(inf_mat.rs, dtype=np.float64)[layout.node_idx]
 
     return Lambda(None, np.zeros(len(layout.sizes), dtype=np.int64), np.zeros(len(layout.sizes), dtype=np.int64), D, p,
-                  kernel.cell_pairs(layout.sizes), size=0, shell=True)
+                  memory.cell_pairs(layout.sizes), size=0, shell=True)
 
 
 LAMBDA_MARGIN = 1 << 20
@@ -154,7 +153,7 @@ def lambda_blocks_gpu(inf_mat, layout, p=KEY_BITS):
     """
     import cupy as cp
     from hypercom import kernel_gpu
-    kernel.check_cell_pairs(layout.sizes)
+    memory.check_cell_pairs(layout.sizes)
     if int(np.max(layout.sizes)) > 65535:
         raise kernel_gpu.internal_error("a sample of more than 65535 cells for tiles made whole")
     cell = np.ascontiguousarray(layout.node_idx, dtype=np.int32)
@@ -193,7 +192,7 @@ def lambda_blocks_gpu(inf_mat, layout, p=KEY_BITS):
     del lam
     cp.get_default_memory_pool().free_all_blocks()
 
-    return Lambda(None, base, toff, D, p, kernel.cell_pairs(layout.sizes), gpu_words=words, size=total + SLACK)
+    return Lambda(None, base, toff, D, p, memory.cell_pairs(layout.sizes), gpu_words=words, size=total + SLACK)
 
 
 def node_components(inf_mat):
@@ -218,13 +217,13 @@ def check_connected(inf_mat, exact):
         outside = int(np.sum(label != label[0]))
         raise ValueError(f"memory mode needs a connected hypergraph, but {outside} of its {N} nodes have no path to the others (influence "
                          "0), which memory mode cannot score: make the hyperedges with generate_hyperedges, which keeps the largest "
-                         f"connected part, or give the exact kernels' {kernel.format_gb(exact)} with the memory_gb argument")
+                         f"connected part, or give the exact kernels' {memory.format_gb(exact)} with the memory_gb argument")
 
 
 def check_tiles(A, B, entries):
     if not (np.all(A > 0) and np.all(np.isfinite(A)) and np.all(B > 0) and np.all(np.isfinite(B))):
         raise ValueError("some cells have an influence of 0 on a gene of these pairs (no path of hyperedges joins them), which memory mode "
-                         "cannot score; the exact kernels need about " + kernel.format_gb(kernel.kernel_memory(entries)["exact"])
+                         "cannot score; the exact kernels need about " + memory.format_gb(memory.kernel_memory(entries)["exact"])
                          + ": give that with the memory_gb argument")
 
 
@@ -264,7 +263,7 @@ def score_grids_lambda(layout, A, B, lig, rec, threads, backend="cpu"):
         from hypercom import kernel_gpu
         return kernel_gpu.score_grids_gpu(layout, A, B, lig, rec, threads, key_parts_of(layout))
     passes = PASSES if layout.passes is None else layout.passes
-    A, B, lig, rec = kernel_cpu.core_inputs(A, B, lig, rec)
+    A, B, lig, rec = score.core_inputs(A, B, lig, rec)
     sender = np.zeros((layout.n, len(lig)), order="F")
     receiver = np.zeros((layout.n, len(lig)), order="F")
     _core.score_lambda(*layout.lam.core_args(), A, B, layout.sample_ids, lig, rec, threads, layout.lam.p, passes, sender, receiver)
@@ -278,7 +277,7 @@ def screen_lambda(layout, A, B, lig, rec, threads, backend="cpu", keep_ids=False
     if score.gpu_for(backend, layout):
         from hypercom import kernel_gpu
         return kernel_gpu.screen_grids_gpu(layout, A, B, lig, rec, threads, key_parts_of(layout))
-    A, B, lig, rec = kernel_cpu.core_inputs(A, B, lig, rec)
+    A, B, lig, rec = score.core_inputs(A, B, lig, rec)
     out = [np.empty((layout.n, len(lig)), order="F") for _ in range(4)]
     _core.screen_lambda(*layout.lam.core_args(), A, B, layout.sample_ids, lig, rec, threads, screen_cpu.id_budget(layout.total, True),
                         keep_ids, layout.lam.p, *out)

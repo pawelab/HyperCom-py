@@ -21,8 +21,8 @@ except ImportError:
     cp = None
 
 from hypercom import buckets
-from hypercom import f2
 from hypercom import kernel_gpu
+from hypercom import memory_mode
 from hypercom import screen_cpu
 
 STR = 128
@@ -102,7 +102,7 @@ def plan_chunks(layout, lam):
         J0 = 0
         while J0 < T:
             J1 = J0 + 1
-            while J1 < T and f2.TILE_BYTES * (J1 + 1) * (J1 + 2) // 2 - f2.TILE_BYTES * J0 * (J0 + 1) // 2 <= target:
+            while J1 < T and memory_mode.TILE_BYTES * (J1 + 1) * (J1 + 2) // 2 - memory_mode.TILE_BYTES * J0 * (J0 + 1) // 2 <= target:
                 J1 += 1
             words = 3 * 64 * (J1 * (J1 + 1) // 2 - J0 * (J0 + 1) // 2)
             chunks.append(Chunk(blk, s, st, 8 * J0, min(8 * J1, s), J0, J1, off, words))
@@ -188,7 +188,7 @@ class Store:
                                                                          np.int64(nlb), f["nptr"], f["nedge"], f["ny"], f["Zen"],
                                                                          np.int64(f["N"]), Dn, np.float64(f["rc"]), np.int32(sh), t, mm,
                                                                          bad))
-            ch.cbase = f2.gpu_lambda_base(mm, bad)
+            ch.cbase = memory_mode.gpu_lambda_base(mm, bad)
             out = self.data[ch.off:ch.off + ch.size] if self.resident else words[:ch.size]
             mod.get_function("lambda_chunk_write")((-(-n6 // 256),), (256,), (t, np.int64(n6), np.int64(ch.cbase), out, wide))
             if not self.resident:

@@ -201,6 +201,16 @@ void woodbury_delta_c_py(const Vec<int32_t> &hp, const Vec<int32_t> &hi, const V
   run_released([&]{ woodbury_delta_c(H, rs.data(), rs.shape(0), r, threads, delta.data(), C.data(), py_interrupted); });
 }
 
+nb::tuple spd_inverse_py(Out C, int threads){
+  if(C.shape(0) != C.shape(1)) throw std::invalid_argument("C must be square");
+  size_t column = 0;
+  double rcond = 0;
+  bool pd = false;
+  run_released([&]{ pd = spd_inverse(C.data(), C.shape(0), threads, column, rcond, py_interrupted); });
+
+  return nb::make_tuple(pd, column, rcond);
+}
+
 void woodbury_z_py(const Vec<int32_t> &hp, const Vec<int32_t> &hi, const Vec<double> &hx, size_t n, const Vec<double> &delta,
                    const Mat &Cinv, const Vec<double> &rs, int threads, Out Z){
   const size_t E = hp.shape(0) > 0 ? hp.shape(0) - 1 : 0;
@@ -303,6 +313,9 @@ NB_MODULE(_core, m){
         "rs"_a.noconvert(), "r"_a, "threads"_a, "delta"_a.noconvert(), "C"_a.noconvert(),
         "Woodbury: Delta from the row sums (checked against the hyperedges) and the lower triangle of C = I - (1 - r) H' Y into C "
         "(zeros, Fortran order); H as the slots of its node x hyperedge CSC matrix");
+  m.def("spd_inverse", &spd_inverse_py, "C"_a.noconvert(), "threads"_a,
+        "C^-1 in place of the lower triangle of a symmetric positive definite C (Fortran order; both triangles out), the same bits at any "
+        "thread count: (positive definite, failing column from 1, reciprocal condition number in the 1-norm)");
   m.def("woodbury_z", &woodbury_z_py, "hp"_a.noconvert(), "hi"_a.noconvert(), "hx"_a.noconvert(), "n"_a, "delta"_a.noconvert(),
         "Cinv"_a.noconvert(), "rs"_a.noconvert(), "threads"_a, "Z"_a.noconvert(),
         "Woodbury: Z = C^-1 Y' D into Z (zeros, hyperedges x nodes, Fortran order)");

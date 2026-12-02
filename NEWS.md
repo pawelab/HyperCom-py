@@ -11,6 +11,8 @@ First version of the Python port of the R package HyperCom (follows R HyperCom 0
 * **Same results as R.** The scoring, screening and influence kernels are the R package's C++ code (the shared core), compiled into
   the extension `hypercom._core`: started from the same influence matrix, scores, priorities, p-values and order equal R's to the
   last bit.
+* **The influence matrix is R's to the bit.** The inverse of woodbury's hyperedge matrix is the shared core's too (no LAPACK), so
+  R and Python make the same matrix on every computer and BLAS (R 0.3.2's, made with LAPACK, differs in the last bits).
 * **R 0.3.x features:** optional `sample` and metadata, `prioritize=False`, p-values with screening (`exact_priority` for exact
   priorities), memory mode when exact scoring does not fit `memory_gb`, `resume` from `<outdir>/6.priority/cache`, cells and genes
   outside the largest connected part of the hypergraph left out with a warning.

@@ -1,4 +1,4 @@
-// influence.h: the woodbury influence matrix from its factors, without LAPACK (the host inverts the hyperedge matrix C with its own)
+// influence.h: the woodbury influence matrix from its factors, without LAPACK (C^-1 by spd_inverse, chol.h)
 //
 // The adjacency of a hypergraph is A = H H' with its diagonal set to 0, H the node x hyperedge incidence counts. So K = D - (1 - r) A =
 // Delta - (1 - r) H H' with the diagonal Delta = D + (1 - r) diag(H H'), and by the Woodbury identity K^-1 = Delta^-1 + (1 - r) Y C^-1 Y'
@@ -7,9 +7,9 @@
 // of nonnegative terms (no cancellation). F is never stored: the factors (H, Delta, Z) take O(e n) memory, and any block F[rows, cols]
 // is made from them on demand at |rows| x |cols| x (hyperedges per row node), each entry the same at any `threads` and in any block.
 //
-// Steps (the host's: inputs, results, and C^-1 by LAPACK dpotrf + dpocon + dpotri on the lower triangle of C):
+// Steps (the host's: inputs and results):
 //   woodbury_delta   Delta from the row sums D, checked against the hyperedges
-//   woodbury_c       C's lower triangle (the host inverts it in place), mirror_lower its upper triangle
+//   woodbury_c       C's lower triangle, which spd_inverse (chol.h) turns into C^-1 in place
 //   woodbury_z       Z = C^-1 Y' D
 //   fill_block       F[rows, cols]; influence_blocks: the grid kernels' within-sample blocks (dense_blocks: from a dense F)
 //   influence_lambda memory mode's Λ = -ln F tiles of 6-byte integer keys (f2.h), a panel at a time, no F block held
@@ -245,13 +245,6 @@ inline void woodbury_c(const Incidence &h, const int *hp, const int *hi, const d
     }
     for(size_t e = f; e < E; ++e) col[e] = (e == f ? 1.0 : 0.0) - c * col[e];
   }, check);
-}
-
-// The upper triangle of an E x E column-major matrix from its lower one
-inline void mirror_lower(double *C, size_t E){
-  for(size_t f = 0; f < E; ++f){
-    for(size_t e = f + 1; e < E; ++e) C[f + e * E] = C[e + f * E];
-  }
 }
 
 // Z = C^-1 Y' D (E x N, column-major, zero-filled by the host), column j summed over the node's hyperedges in ascending order; Cinv

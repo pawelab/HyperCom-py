@@ -3,7 +3,8 @@
 The woodbury factors and blocks are the R package's, from the shared C++ core (hypercom._core; src/core/influence.h): every entry is
 summed over its node's hyperedges in ascending order, so entries that are equal in exact arithmetic (cells with the same genes) come
 out equal to the bit, and exactly tied scores stay tied as in R. BLAS products would round them differently by position and break
-those ties. The inverse of the hyperedge matrix is scipy's LAPACK (dpotrf, dpocon, dpotri), as R's is its own.
+those ties. The inverse of the hyperedge matrix is the core's too (src/core/chol.h, no LAPACK), so the factors are R's to the bit on every
+computer.
 """
 import numpy as np
 import scipy.linalg
@@ -174,22 +175,15 @@ def influence_factors(adj, rs, r, threads=1):
     hp, hi, hx = csc_slots(adj.H)
     rs = np.ascontiguousarray(rs, dtype=np.float64)
     delta = np.empty(N)
-    L = np.zeros((E, E), order="F")
-    _core.woodbury_delta_c(hp, hi, hx, N, rs, float(r), threads, delta, L)
-    S = np.tril(L) + np.tril(L, -1).T
-    anorm = np.abs(S).sum(axis=0).max()
-    chol, info = scipy.linalg.lapack.dpotrf(L, lower=1, clean=1)
-    if info != 0:
+    Cinv = np.zeros((E, E), order="F")
+    _core.woodbury_delta_c(hp, hi, hx, N, rs, float(r), threads, delta, Cinv)
+    positive_definite, column, rcond = _core.spd_inverse(Cinv, threads)
+    if not positive_definite:
         raise ValueError("the influence matrix cannot be factored by method \"woodbury\": its hyperedge matrix is not positive definite; "
                          "use method=\"lu\" (inf_mat_method=\"lu\" in run())")
-    rcond, info = scipy.linalg.lapack.dpocon(chol, anorm, uplo="L")
     check_rcond(rcond)
-    Cinv, info = scipy.linalg.lapack.dpotri(chol, lower=1)
-    if info != 0:
-        raise utils.internal_error(f"LAPACK dpotri info {info}")
-    Cinv = np.tril(Cinv) + np.tril(Cinv, -1).T  # symmetric: its transpose is the Fortran-ordered copy
     Zt = np.zeros((N, E))
-    _core.woodbury_z(hp, hi, hx, N, delta, Cinv.T, rs, threads, Zt.T)
+    _core.woodbury_z(hp, hi, hx, N, delta, Cinv, rs, threads, Zt.T)
 
     return Influence(adj.H, rs, delta, Zt, r, adj.nodes, threads)
 

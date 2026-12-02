@@ -4,11 +4,11 @@ Two fixtures from the R package: tests/data/fixture (handwritten b999a01's outpu
 tests/data/fixture032 (R HyperCom 0.3.2, code/export_py_refs032.R: every step in every mode, plus the cases of the 0.3.x checks).
 The port must give 0.3.2's results bit for bit (wiki python/port.md); the graph steps also match handwritten's.
 
-The influence matrix is the one step whose last bits depend on the computer: the inverse of the hyperedge matrix is LAPACK's
-(scipy's here, R's own there), and the BLAS behind it picks CPU-specific kernels. So the steps after it start from R's influence
-matrix (`inf_mat`: an Influence of R 0.3.2's woodbury factors, code/export_py_factors032.R), bit for bit on any computer; the port's
-own (`inf_mat_py`) equals R's to the bit on the computer the references were made on (set HYPERCOM_REFERENCE_MACHINE=1 there) and
-within INFMAT_RTOL elsewhere.
+R 0.3.2 inverted the hyperedge matrix with LAPACK, whose last bits depend on the CPU and BLAS; since round 1202 R and the port both
+use the core's inverse (chol.h), the same bits on every computer. So the steps after the influence matrix start from R 0.3.2's
+(`inf_mat`: an Influence of its woodbury factors, code/export_py_factors032.R), which the 0.3.2 outputs were made from; the port's own
+(`inf_mat_py`) has the factors of R with the core's inverse to the bit (factors_core_Z.f64, code/export_py_core_z.R) and is within
+INFMAT_RTOL of R 0.3.2's.
 """
 import os
 
@@ -24,7 +24,6 @@ FIXTURE = os.path.join(HERE, "data", "fixture")
 FIXTURE032 = os.path.join(HERE, "data", "fixture032")
 CASES = os.path.join(FIXTURE032, "cases")
 INFMAT_RTOL = 1e-12
-REFERENCE_MACHINE = os.environ.get("HYPERCOM_REFERENCE_MACHINE") == "1"
 
 
 def read_names(path):
@@ -119,6 +118,13 @@ def r_factors(adj, fixture=FIXTURE032):
     Zt = f("Z.f64", "<f8").reshape(N, E)  # Z hyperedge x node, column-major
 
     return influence.Influence(H, f("rs.f64", "<f8"), f("delta.f64", "<f8"), Zt, float(f("r.f64", "<f8")[0]), nodes)
+
+
+def r_core_zt(fixture=FIXTURE032):
+    """Z (as Zt, nodes x hyperedges) of R with the core's inverse (round 1202 on) for a fixture: the port's own must equal it"""
+    E = len(np.fromfile(os.path.join(fixture, "factors_H_p.i32"), dtype="<i4")) - 1
+
+    return np.fromfile(os.path.join(fixture, "factors_core_Z.f64"), dtype="<f8").reshape(-1, E)
 
 
 @pytest.fixture(scope="session")

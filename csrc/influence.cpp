@@ -1,7 +1,8 @@
 // influence.cpp: the shared core's woodbury influence steps (core/influence.h) for the Python module. H is given as the slots of its
 // node x hyperedge CSC matrix (hp E + 1 column pointers, hi node indices, hx counts), as R's dgCMatrix holds it; Z column-major E x N
-// (the port's Zt, N x E C-order, is the same memory). The inverse of C is the caller's (scipy LAPACK).
+// (the port's Zt, N x E C-order, is the same memory). The inverse of C is the core's too (core/chol.h): R's to the bit.
 #include "core/influence.h"
+#include "core/chol.h"
 #include "kernels.h"
 
 namespace {
@@ -17,6 +18,13 @@ void woodbury_delta_c(const HSlots &H, const double *rs, size_t nrs, double r, i
   const std::vector<double> d = hc::woodbury_delta(h, rs, nrs, r);
   std::copy(d.begin(), d.end(), delta);
   hc::woodbury_c(h, H.hp, H.hi, H.hx, delta, r, threads, C, check);
+}
+
+bool spd_inverse(double *C, size_t E, int threads, size_t &column, double &rcond, hc::InterruptFn check){
+  const hc::SpdInverse res = hc::spd_inverse(C, E, threads, check);
+  column = res.column;
+  rcond = res.rcond;
+  return res.positive_definite;
 }
 
 void woodbury_z(const HSlots &H, const double *delta, const double *Cinv, const double *rs, int threads, double *Z, hc::InterruptFn check){

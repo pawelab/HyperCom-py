@@ -188,13 +188,13 @@ class Store:
                                                                          np.int64(nlb), f["nptr"], f["nedge"], f["ny"], f["Zen"],
                                                                          np.int64(f["N"]), Dn, np.float64(f["rc"]), np.int32(sh), t, mm,
                                                                          bad))
-            ch.cbase = memory_mode.gpu_lambda_base(mm, bad)
+            ch.cbase = memory_mode.gpu_lambda_base(mm, bad, lam.entries)
             out = self.data[ch.off:ch.off + ch.size] if self.resident else words[:ch.size]
             mod.get_function("lambda_chunk_write")((-(-n6 // 256),), (256,), (t, np.int64(n6), np.int64(ch.cbase), out, wide))
             if not self.resident:
                 out.get(out=self.data[ch.off:ch.off + ch.size])
         if int(wide.get()[0]):
-            raise kernel_gpu.internal_error("an entry of Lambda outside its chunk's range")
+            raise kernel_gpu.internal_error("a memory-mode key outside its chunk's range")
         del tmp, words
 
     def sample(self):
@@ -452,8 +452,9 @@ WIDE_THREADS = 4 * STR
 LANES_THREADS = 8 * STR
 TOO_MANY_TIES = ("2^32 or more cell pairs fall in one narrow range of keys, too many for memory mode's ranking on the GPU; "
                  "run with backend='cpu'")
-TOO_LARGE = ("a sample of about a million cells or more (2^40 or more cell pairs within samples) is too large for screening on the GPU; "
-             "split the cells into more samples, or run with backend='cpu'")
+TOO_LARGE = ("too many cells per sample for screening on the GPU, which takes fewer than 2^40 cell pairs within samples (about a "
+             "million cells in one sample): run with backend='cpu', or split the cells into more samples (this changes the results: "
+             "cells are compared only within their sample)")
 
 
 def table16():
@@ -509,7 +510,8 @@ def sort_with_permutation(keys):
 
 
 def recount(store, batch):
-    """Each grid's bucket counts in 64 bits (sweep_count), for a batch whose faster counts lost some: G x MM_STRIDE uint64 on the GPU"""
+    """Each grid's bucket counts in 64 bits (sweep_count), for a batch whose 32-bit counts do not add up (a bucket of 2^32 entries or
+    more): G x MM_STRIDE uint64 on the GPU"""
     c64 = cp.zeros((batch.G, MM_STRIDE), dtype=cp.uint64)
     dummy = cp.zeros(1, dtype=cp.uint64)
     launch_sweep(store, "sweep_count", batch, (c64, np.int32(0), dummy, dummy))
@@ -533,9 +535,9 @@ def packed_cells(batch):
 
 
 def screen_batch(store, batch, rows, col3, total):
-    """Screen one batch: bucket counts (screen_count, 16-bit counters in shared memory; a batch whose counts lost some is counted
-    again), the buckets' starts in two levels and the bounds (screen_bounds; screen_bounds_wide with 64-bit starts when a group of
-    256 buckets spans 2^32 entries or more)"""
+    """Screen one batch: bucket counts (screen_count, exact 16-bit counters in shared memory; a batch whose 32-bit counts do not add up
+    to its valid entries is counted again), the buckets' starts in two levels and the bounds (screen_bounds; screen_bounds_wide with
+    64-bit starts when a group of 256 buckets spans 2^32 entries or more)"""
     Gb = batch.G
     lay = store.layout
     if lay.total >= 1 << 40:
@@ -700,8 +702,8 @@ FINE_PER_BUCKET = 20
 
 
 def bucket_counts(store, batch):
-    """Each grid's bucket counts (G x MM_STRIDE int64 on the host) in memory mode: screen_count, or sweep_count when its 16-bit
-    counters lost some"""
+    """Each grid's bucket counts (G x MM_STRIDE int64 on the host) in memory mode: screen_count, or sweep_count when its 32-bit
+    counts do not add up (a bucket of 2^32 entries or more)"""
     params, cellw = packed_cells(batch)
     sizes = store.layout.sizes.astype(np.int64)
     K = int((sizes * (sizes - 1)).sum())

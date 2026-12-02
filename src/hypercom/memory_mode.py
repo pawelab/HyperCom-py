@@ -119,19 +119,21 @@ def lambda_shell(inf_mat, layout, p=KEY_BITS):
 LAMBDA_MARGIN = 1 << 20
 
 
-def gpu_lambda_base(mm, bad):
+def gpu_lambda_base(mm, bad, entries):
     """The base of a block's (or chunk's) tiles made on the GPU: its least entry less LAMBDA_MARGIN, which moves no key (mm: a GPU
-    array of its least and largest entries; bad: the GPU's count of entries of influence 0)"""
+    array of its least and largest entries; bad: the GPU's count of entries of influence 0; entries: the layout's within-sample cell
+    pairs, for the exact kernels' memory in the stops)"""
+    exact = memory.kernel_memory(entries)["exact"]
     if int(bad.get()[0]):
-        raise ValueError("memory mode: cells of one sample are not connected in the hypergraph (influence 0), which memory mode cannot "
-                         "score; give more memory with memory_gb so the exact kernels are used")
+        raise ValueError("some cells of one sample have an influence of 0 on each other (no path of hyperedges joins them), which memory "
+                         "mode cannot score: " + memory.exact_hint(exact))
     lo, hi = (int(x) for x in mm.get())
     if lo > hi:
         lo = hi = 0
     base = lo - LAMBDA_MARGIN
     if (hi + LAMBDA_MARGIN - base) >> 48:
-        raise ValueError("memory mode: the influence values of a sample span too wide a range for its keys; give more memory with "
-                         "memory_gb so the exact kernels are used")
+        raise ValueError("the influence values within one sample differ by too large a factor (about 9 million or more) for memory "
+                         "mode's keys: " + memory.exact_hint(exact))
 
     return base
 
@@ -155,7 +157,7 @@ def lambda_blocks_gpu(inf_mat, layout, p=KEY_BITS):
     from hypercom import kernel_gpu
     memory.check_cell_pairs(layout.sizes)
     if int(np.max(layout.sizes)) > 65535:
-        raise kernel_gpu.internal_error("a sample of more than 65535 cells for tiles made whole")
+        raise kernel_gpu.internal_error("memory mode's tiles made whole for a sample of more than 65,535 cells")
     cell = np.ascontiguousarray(layout.node_idx, dtype=np.int32)
     toff = np.zeros(len(layout.sizes))
     total = _core.lambda_layout(cell, layout.sample_ids, len(inf_mat.nodes), toff)
@@ -182,13 +184,13 @@ def lambda_blocks_gpu(inf_mat, layout, p=KEY_BITS):
         for ps in (0, 1):
             mod.get_function("lambda_pass")(grid, (256,), (np.int32(ps), cell_b, np.int64(s), np.int64(toff[b] // 6), nptr, nedge, nyg, Zen,
                                                           np.int64(N), Dn, np.float64(rc), np.int32(sh), lam, mm, bad))
-        base[b] = gpu_lambda_base(mm, bad)
+        base[b] = gpu_lambda_base(mm, bad, memory.cell_pairs(layout.sizes))
         T = -(-s // TILE)
         n6 = TILE_BYTES * (T * (T + 1) // 2) // 6
         mod.get_function("lambda_write")((-(-n6 // 256),), (256,), (lam, np.int64(toff[b] // 6), np.int64(n6), np.int64(base[b]), words,
                                                                     wide))
     if int(wide.get()[0]):
-        raise kernel_gpu.internal_error("an entry of Lambda outside its block's range")
+        raise kernel_gpu.internal_error("a memory-mode key outside its sample's range")
     del lam
     cp.get_default_memory_pool().free_all_blocks()
 
@@ -217,14 +219,13 @@ def check_connected(inf_mat, exact):
         outside = int(np.sum(label != label[0]))
         raise ValueError(f"memory mode needs a connected hypergraph, but {outside} of its {N} nodes have no path to the others (influence "
                          "0), which memory mode cannot score: make the hyperedges with generate_hyperedges, which keeps the largest "
-                         f"connected part, or give the exact kernels' {memory.format_gb(exact)} with the memory_gb argument")
+                         "connected part, or " + memory.exact_hint(exact))
 
 
 def check_tiles(A, B, entries):
     if not (np.all(A > 0) and np.all(np.isfinite(A)) and np.all(B > 0) and np.all(np.isfinite(B))):
         raise ValueError("some cells have an influence of 0 on a gene of these pairs (no path of hyperedges joins them), which memory mode "
-                         "cannot score; the exact kernels need about " + memory.format_gb(memory.kernel_memory(entries)["exact"])
-                         + ": give that with the memory_gb argument")
+                         "cannot score: " + memory.exact_hint(memory.kernel_memory(entries)["exact"]))
 
 
 def grid_keys(row_sample, a, b, net, sh, base, lD52, kD, c1, c2):

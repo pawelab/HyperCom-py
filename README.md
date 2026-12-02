@@ -59,7 +59,7 @@ in `adata.obs`. One line gets it from the usual formats (`import anndata`, `impo
 | 10x `.h5` file | `adata = sc.read_10x_h5(file)` |
 | `.h5ad` file | `adata = anndata.read_h5ad(file)` |
 | SpatialData (Xenium, CosMx, MERFISH, Visium through spatialdata-io) | `hypercom.run_anndata(sdata.tables["table"], lrdb, ...)` |
-| Seurat or SingleCellExperiment in R | in R: `zellkonverter::writeH5AD(Seurat::as.SingleCellExperiment(obj), "obj.h5ad")` (Bioconductor; drop the `as.SingleCellExperiment` for an SCE), then `anndata.read_h5ad` |
+| Seurat or SingleCellExperiment in R | in R: `zellkonverter::writeH5AD(Seurat::as.SingleCellExperiment(obj), "obj.h5ad")` (Bioconductor; for an SCE drop `as.SingleCellExperiment`; the first call installs its own Python, a few minutes), then `anndata.read_h5ad` |
 | a counts table, cells as rows | `counts = pandas.read_csv(file, index_col=0)`, then `hypercom.run(lrdb, counts, metadata)` |
 
 - **Several samples** read one by one: `adata = anndata.concat({"s1": a1, "s2": a2}, label="sample", index_unique="-")` adds the

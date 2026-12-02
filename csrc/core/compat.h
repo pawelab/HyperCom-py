@@ -1,6 +1,6 @@
 // compat.h: what the kernels need beyond standard C++ (GCC and clang builtins, x86 detection), with the MSVC equivalents, so the core
-// builds with R's compilers (GCC, clang) and with MSVC for Python wheels on Windows. Integer and IEEE double operations only: every
-// branch gives the same bits.
+// builds with R's compilers (GCC, clang), with clang-cl (Python wheels on Windows) and with MSVC. Integer and IEEE double operations
+// only: every branch gives the same bits.
 #ifndef HYPERCOM_COMPAT_H
 #define HYPERCOM_COMPAT_H
 

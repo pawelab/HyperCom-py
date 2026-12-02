@@ -147,14 +147,14 @@ scores = res.score("TGFB1", ["TGFBR1", "TGFBR2"])      # score per cell
 ## Run time and memory
 
 Time and memory grow with the square of the number of cells **per sample**: 1,000 cells take seconds, 20,000 cells in three
-samples about a minute on 16 CPU threads. Memory: about 20 bytes per pair of cells in the same sample, plus about 1.1 GB. With
-less memory (`memory_gb`), hypercom switches to a leaner mode (priorities within ~1e-11).
+samples about a minute on 16 CPU threads. hypercom fits its scoring to the memory it has and is fastest with about 20 bytes per
+pair of cells in the same sample, plus about 1.1 GB. It uses 90% of the computer's memory, or on Linux of the cluster job's limit;
+on a cluster, give the job's memory: `memory_gb=64`.
 
 | Scoring 20,000 cells | 16 CPU threads | GPU | Speed-up |
 |---|---|---|---|
-| exact | 55 s | 4.1 s | 13× |
+| without p-values | 55 s | 4.1 s | 13× |
 | with p-values | 241 s | 22 s | 11× |
-| leaner memory mode | 79 s | 4.7 s | 17× |
 
 <sub>`prioritize_lr` on 104 ligand-receptor pairs (every 10th of the CellChat mouse pairs expressed) for 20,000 cells in three samples,
 resampled from a mouse single-cell dataset. Intel i9-12900K (16 threads) vs NVIDIA RTX 5070 Ti (16 GB); the same results on both.</sub>

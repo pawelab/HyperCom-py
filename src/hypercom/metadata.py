@@ -151,8 +151,8 @@ def check_labels(sample_vals, group_vals):
     missing_sample = int(sum(v is None for v in sample_vals))
     missing_group = int(sum(v is None for v in group_vals))
     if missing_sample > 0 or missing_group > 0:
-        raise ValueError(f"sample and group must not be missing for cells in the graph: {missing_sample} cells miss a sample and "
-                         f"{missing_group} a group")
+        raise ValueError(f"sample and group must not be missing (NaN) for cells that express a ligand or receptor gene: {missing_sample} "
+                         f"cells miss a sample and {missing_group} a group; fill them in, or leave these cells out of counts and metadata")
     if any(v == "gene" for v in sample_vals) or any(v == "gene" for v in group_vals):
         raise ValueError("\"gene\" labels gene nodes and cannot name a sample or group")
 

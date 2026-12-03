@@ -19,8 +19,8 @@ sort's buffer (SEARCH_BYTES).
 Screening (screen_grids_gpu): R's bucket table from R's key sample (gathered on the GPU, made on the CPU by buckets.make_buckets),
 each bucket's entries counted with atomics, then each entry's bound sums as screen_cpu adds them; bounds divided on the CPU.
 
-The influence blocks or tiles are uploaded once per layout. Grids that do not fit on the GPU (MEMORY_FRACTION of the card) are scored
-on the CPU, with a message.
+The influence blocks or tiles are uploaded once per layout. Grids that do not fit on the GPU (CuPy's pool, pool_limit of the card) are
+scored on the CPU, with a message.
 """
 import os
 
@@ -35,7 +35,8 @@ from hypercom import buckets
 from hypercom import score
 from hypercom import screen_cpu
 
-MEMORY_FRACTION = 0.8
+MEMORY_FRACTION = 0.9
+MIN_LEFT = 3 << 30
 TR = 256
 TC = 32
 FENCE = 64
@@ -194,31 +195,57 @@ def gpu_status():
     return _status[0]
 
 
-def memory_mode_on_card(sizes):
-    """Whether memory mode's tiles fit on the GPU where exact mode's F blocks do not (as kernel_sweep.Store keeps them): exact mode
-    then streams F from host memory for every pass, memory mode scores from the card, several times faster (order, p-values and calls
-    the same). HYPERCOM_GPU_MEMORY_MODE=0 keeps exact mode"""
+def memory_mode_on_gpu(sizes, held=0):
+    """Whether exact mode's F blocks do not fit on the GPU (as kernel_sweep.Store keeps them, beside held bytes still to come,
+    factor_bytes): exact mode then streams F from host memory for every pass, memory mode streams Λ, a third of F's bytes, or scores
+    from the card when its tiles fit, about 1.8 times faster streamed and 2.5 on the card (desktop 57k / 60k, 2026-12-03; order,
+    p-values and calls the same). HYPERCOM_GPU_MEMORY_MODE=0 keeps exact mode"""
     if os.environ.get("HYPERCOM_GPU_MEMORY_MODE", "") == "0":
         return False
-    from hypercom import memory_mode
     from hypercom import kernel_sweep
     sizes = np.asarray(sizes, dtype=np.int64)
-    tiles = -(-sizes // memory_mode.TILE)
     f_bytes = 8 * int((sizes ** 2).sum())
-    lam_bytes = memory_mode.TILE_BYTES * int((tiles * (tiles + 1) // 2).sum())
-    room = gpu_budget() - kernel_sweep.RESERVE - 4 * kernel_sweep.chunk_bytes()
 
-    return f_bytes > room and lam_bytes <= room
+    return f_bytes > gpu_budget() - held - kernel_sweep.work_bytes(sizes)
+
+
+def factor_bytes(inf_mat):
+    """GPU bytes gpu_factors will keep for a factored influence matrix (0 once they are on the GPU): Store's check sees them in the
+    pool, so memory_mode_on_gpu counts them too"""
+    if getattr(inf_mat, "_gpu_factors", None) is not None:
+        return 0
+    N = len(inf_mat.nodes)
+    nnz = len(inf_mat.hi)
+
+    return 8 * int(np.size(inf_mat.Zt)) + 8 * (N + 1) + 12 * nnz + 8 * (int(np.size(inf_mat.rs)) + int(np.size(inf_mat.delta)))
 
 
 def gpu_budget():
-    """Bytes the GPU can still give this process: its free memory and the free blocks of CuPy's pool, within MEMORY_FRACTION of the
-    card (the pool's limit) less what the pool already holds in use"""
+    """Bytes the GPU can still give this process: its free memory and the free blocks of CuPy's pool, within the pool's limit
+    (pool_limit) less what the pool already holds in use"""
     free, total = cp.cuda.runtime.memGetInfo()
     pool = cp.get_default_memory_pool()
-    pool.set_limit(fraction=MEMORY_FRACTION)
+    limit = pool_limit(total)
+    pool.set_limit(size=limit)
 
-    return int(min(free + pool.free_bytes(), MEMORY_FRACTION * total - pool.used_bytes()))
+    return int(min(free + pool.free_bytes(), limit - pool.used_bytes()))
+
+
+def fresh_room():
+    """Bytes CuPy's pool can still take from the card for new chunks, within its limit (pool_limit): unlike gpu_budget, its own
+    free blocks do not count, as a large array cannot use the free ends of chunks in use"""
+    free, total = cp.cuda.runtime.memGetInfo()
+    pool = cp.get_default_memory_pool()
+    limit = pool_limit(total)
+    pool.set_limit(size=limit)
+
+    return int(min(free, limit - pool.total_bytes()))
+
+
+def pool_limit(total):
+    """CuPy's pool limit on a card of total bytes: MEMORY_FRACTION of it, leaving at least MIN_LEFT outside the pool (CUDA context,
+    libraries, a display): 12.9 of a 16 GB card's 15.9 GiB, 126 of an H200's 140 GiB, where 0.8 left 28"""
+    return int(min(MEMORY_FRACTION * total, total - MIN_LEFT))
 
 
 UPLOAD_CHUNK = 32 << 20

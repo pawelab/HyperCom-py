@@ -197,7 +197,7 @@ def choose_kernel(inf_mat, metadata, memory_gb=None, verbose=False, backend="cpu
     """Choose the grid kernels of a run
 
     `choose_kernel` returns how prioritize_lr and score_hypercom score grids: exact, or memory mode. On the GPU memory mode is also
-    chosen when its tiles fit on the card and exact mode's F blocks do not (kernel_gpu.memory_mode_on_card)
+    chosen when exact mode's F blocks do not fit on the card (kernel_gpu.memory_mode_on_gpu): Λ on the card, or streamed, beats F streamed
 
     Args:
         inf_mat: An Influence or DenseInfluence
@@ -219,7 +219,7 @@ def choose_kernel(inf_mat, metadata, memory_gb=None, verbose=False, backend="cpu
     card = False
     if kern.type == "exact" and factored and backend != "cpu":
         from hypercom import kernel_gpu
-        card = kernel_gpu.memory_mode_on_card(sizes) and memory_mode.is_connected(inf_mat)
+        card = kernel_gpu.memory_mode_on_gpu(sizes, kernel_gpu.factor_bytes(inf_mat)) and memory_mode.is_connected(inf_mat)
         if card:
             kern.type = "memory"
     kern.need = need[kern.type]
@@ -229,7 +229,7 @@ def choose_kernel(inf_mat, metadata, memory_gb=None, verbose=False, backend="cpu
     if verbose:
         print(f"Scoring needs at most about {format_gb(kern.need)} of memory"
               + (f" (memory mode; exact scoring would need {format_gb(need['exact'])})" if kern.type == "memory" else "")
-              + (": memory mode fits on the GPU, exact scoring would stream from host memory (exact_priority=True scores every pair "
+              + (": exact scoring's F does not fit on the GPU, memory mode is faster there (exact_priority=True scores every pair "
                  "fully)" if card else ""))
 
     return kern

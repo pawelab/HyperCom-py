@@ -31,7 +31,7 @@ GRIDS = 128
 BATCH = 256
 MIN_ROOM = 2 << 30
 NBUF = 2
-RESERVE = 1 << 30
+RESERVE = 256 << 20
 _SWEEP = False
 _HOST = False
 _PAGEABLE = False
@@ -52,6 +52,19 @@ def module():
 
 def chunk_bytes():
     return CHUNK_BYTES
+
+
+def work_bytes(sizes):
+    """GPU bytes the sweeps need beside the store at most: per batch of GRIDS grids their key parts (16 B per cell), sums and finished
+    bounds or scores (80 B per cell), and their sampled keys or bucket starts, whichever is more; R's key sample (24 B per sampled
+    entry). Store keeps the store on the GPU, and kernel_gpu.memory_mode_on_gpu takes exact mode, only with this much room beside it;
+    a store on the GPU streams no chunks (no NBUF buffers), the pool's limit leaves the CUDA context its room (kernel_gpu.MIN_LEFT),
+    and an out-of-memory beside the store still moves it to host memory (on_gpu)"""
+    sizes = np.asarray(sizes, dtype=np.int64)
+    n = int(sizes.sum())
+    ns = int(buckets.sample_count(sizes, buckets.sample_step(int((sizes ** 2).sum())))[-1])
+
+    return GRIDS * (96 * n + max(8 * ns, 32 * MM_STRIDE)) + 24 * ns
 
 
 def wanted():
@@ -130,7 +143,7 @@ class Store:
         itemsize = np.dtype(dtype).itemsize
         self.nbytes = size * itemsize
         f = kernel_gpu.gpu_factors(inf_mat)
-        self.resident = not _HOST and self.nbytes + RESERVE + max_chunk(self.chunks) * itemsize * 4 <= kernel_gpu.gpu_budget()
+        self.resident = not _HOST and self.nbytes + work_bytes(layout.sizes) <= kernel_gpu.gpu_budget()
         self.pinned = False
         if self.resident:
             self.data = cp.empty(size, dtype=dtype)
@@ -238,6 +251,20 @@ class Store:
         self.si = cp.asarray(np.concatenate(si))
         self.sj = cp.asarray(np.concatenate(sj))
         self.sval = cp.asarray(np.ascontiguousarray(np.concatenate(val), dtype=np.int64))
+
+    def to_host(self):
+        """Move the store from the GPU to host memory (kernel_sweep.on_gpu: the sweeps ran out of GPU memory beside it); results the
+        same, the sweeps then copy its chunks in"""
+        import gc
+        host, self.pinned = host_array(self.data.size, self.data.dtype, self.layout.verbose)
+        self.data.get(out=host)
+        self.data = host
+        self.resident = False
+        gc.collect()
+        cp.get_default_memory_pool().free_all_blocks()
+        if self.layout.verbose:
+            print(f"  the GPU ran out of memory beside the influence values ({self.nbytes / 2**30:.1f} GiB): moved them to host memory "
+                  "(slower, same results)", flush=True)
 
     def gather(self, w, k):
         """Elements w, w + 1, ..., w + k - 1 of the store for each w (a NumPy array: rows of k)"""
@@ -584,30 +611,67 @@ def screen_batch(store, batch, rows, col3, total):
 
 def screen_grids(layout, A, B, lig, rec, threads, order=None):
     """Bound the sender and receiver scores of many grids by sweeps of the layout's chunks; four cell x grid arrays (as
-    kernel_gpu.screen_grids_gpu)"""
+    kernel_gpu.screen_grids_gpu), finished batch by batch so the GPU holds one batch's sums"""
     store = store_of(layout)
     G = len(lig)
     n = layout.n
-    if G == 0:
-        return {nm: np.empty((n, 0)) for nm in screen_cpu.NAMES}
-    rows = cp.zeros((G, 3, n), dtype=cp.uint64)
-    col3 = cp.zeros((G, 3 * n), dtype=cp.uint64)
-    total = cp.zeros(G, dtype=cp.uint64)
+    out = [np.empty((n, G)) for _ in screen_cpu.NAMES]
     for b0 in range(0, G, GRIDS):
         b1 = min(b0 + GRIDS, G)
-        batch = GridBatch(store, layout, A, B, lig[b0:b1], rec[b0:b1], threads)
-        screen_batch(store, batch, rows[b0:b1], col3[b0:b1], total[b0:b1])
-        del batch
-    return dict(zip(screen_cpu.NAMES, kernel_gpu.finish(layout, "finish_bounds", (rows, col3, total, cp.asarray(layout.sizes),
-                                                                                       cp.asarray(layout.row_sample)), 4, G, order), strict=True))
+        res = on_gpu(store, lambda: screen_batch_bounds(store, layout, A, B, lig[b0:b1], rec[b0:b1], threads, order))
+        for q in range(len(out)):
+            out[q][:, b0:b1] = res[q]
+
+    return dict(zip(screen_cpu.NAMES, out, strict=True))
 
 
-def pool_capacity(store, per_entry):
-    """Pool entries that fit beside the store (when on the GPU) and the sweeps' buffers (_POOL, set by tests, sets it)"""
+def screen_batch_bounds(store, layout, A, B, lig, rec, threads, order):
+    """The four bound arrays (cell x grid, host) of one batch of grids"""
+    Gb = len(lig)
+    n = layout.n
+    rows = cp.zeros((Gb, 3, n), dtype=cp.uint64)
+    col3 = cp.zeros((Gb, 3 * n), dtype=cp.uint64)
+    total = cp.zeros(Gb, dtype=cp.uint64)
+    batch = GridBatch(store, layout, A, B, lig, rec, threads)
+    screen_batch(store, batch, rows, col3, total)
+    del batch
+
+    return kernel_gpu.finish(layout, "finish_bounds", (rows, col3, total, cp.asarray(layout.sizes), cp.asarray(layout.row_sample)), 4,
+                             Gb, order)
+
+
+def on_gpu(store, fn):
+    """fn(), run again once with the store moved to host memory if the GPU ran out of memory while the store was on it (Store keeps it
+    there only with work_bytes of room beside it, which should be enough); CuPy's out of memory otherwise stops with OUT_OF_MEMORY"""
+    try:
+        return fn()
+    except MemoryError as e:
+        if not store.resident:
+            raise_memory(e)
+    store.to_host()
+    try:
+        return fn()
+    except MemoryError as e:
+        raise_memory(e)
+
+
+def raise_memory(e):
+    """Raise OUT_OF_MEMORY for CuPy's out of GPU memory (a MemoryError), else the error itself"""
+    if isinstance(e, cp.cuda.memory.OutOfMemoryError):
+        raise MemoryError(kernel_gpu.OUT_OF_MEMORY) from e
+    raise e
+
+
+def pool_capacity(store, per_entry, extra=0):
+    """Pool entries that fit beside the store (when on the GPU), the sweeps' buffers and extra bytes (_POOL, set by tests, sets it):
+    within the memory CuPy's pool can still take from the card (kernel_gpu.fresh_room), not its free blocks, which after
+    free_all_blocks are the unused ends of chunks still in use and cannot hold a pass array (60k: 0.6 GB of them; 200k on an H200,
+    job 9080009: more than the 1 GiB RESERVE of then, so the pool's last array ran out of memory; RESERVE 256 MiB since: the
+    per-pass arrays are small and the largest whole-sorted bucket comes as extra)"""
     import gc
     gc.collect()
     cp.get_default_memory_pool().free_all_blocks()
-    free = kernel_gpu.gpu_budget() - RESERVE
+    free = kernel_gpu.fresh_room() - RESERVE - extra
     if not store.resident:
         free -= NBUF * store.max_size * store.data.dtype.itemsize
     cap = _POOL or free // per_entry
@@ -646,34 +710,44 @@ def score_grids(layout, A, B, lig, rec, threads, order=None):
     store = store_of(layout)
     G = len(lig)
     n = layout.n
-    sums = cp.zeros((G, 4, n), dtype=cp.uint64)
-    Ks = cp.zeros(G, dtype=cp.uint64)
+    out = (np.empty((n, G)), np.empty((n, G)))
     for b0 in range(0, G, GRIDS):
         b1 = min(b0 + GRIDS, G)
-        Gb = b1 - b0
-        batch = GridBatch(store, layout, A, B, lig[b0:b1], rec[b0:b1], threads)
-        rsum = cp.zeros((Gb, n), dtype=cp.uint64)
-        csum = cp.zeros((Gb, n), dtype=cp.uint64)
-        if store.lam:
-            if store.resident:
-                Ks[b0:b1] = cp.asarray(rank_buckets(store, batch, rsum, csum))
-            else:
-                for g in range(Gb):
-                    Ks[b0 + g:b0 + g + 1] = cp.asarray(rank_fine(store, batch.subset(g), rsum[g:g + 1], csum[g:g + 1]))
-            per_cell = cp.asarray((np.repeat(layout.sizes, layout.sizes) - 1).astype(np.uint64))
-            sums[b0:b1, 1] = per_cell
-            sums[b0:b1, 3] = per_cell
+        res = on_gpu(store, lambda: score_batch(store, layout, A, B, lig[b0:b1], rec[b0:b1], threads, order))
+        for q in range(len(out)):
+            out[q][:, b0:b1] = res[q]
+
+    return out
+
+
+def score_batch(store, layout, A, B, lig, rec, threads, order):
+    """The sender and receiver scores (cell x grid, host) of one batch of grids"""
+    Gb = len(lig)
+    n = layout.n
+    sums = cp.zeros((Gb, 4, n), dtype=cp.uint64)
+    batch = GridBatch(store, layout, A, B, lig, rec, threads)
+    rsum = cp.zeros((Gb, n), dtype=cp.uint64)
+    csum = cp.zeros((Gb, n), dtype=cp.uint64)
+    if store.lam:
+        if store.resident:
+            Ks = cp.asarray(rank_buckets(store, batch, rsum, csum))
         else:
-            rcnt = cp.zeros((Gb, n), dtype=cp.uint64)
-            ccnt = cp.zeros((Gb, n), dtype=cp.uint64)
-            Ks[b0:b1] = cp.asarray(rank_buckets(store, batch, rsum, csum, rcnt, ccnt))
-            sums[b0:b1, 1] = rcnt
-            sums[b0:b1, 3] = ccnt
-            del rcnt, ccnt
-        sums[b0:b1, 0] = rsum
-        sums[b0:b1, 2] = csum
-        del rsum, csum, batch
-    return tuple(kernel_gpu.finish(layout, "finish_scores", (sums, Ks), 2, G, order))
+            Ks = cp.asarray(np.concatenate([rank_fine(store, batch.subset(g), rsum[g:g + 1], csum[g:g + 1]) for g in range(Gb)]))
+        per_cell = cp.asarray((np.repeat(layout.sizes, layout.sizes) - 1).astype(np.uint64))
+        sums[:, 1] = per_cell
+        sums[:, 3] = per_cell
+    else:
+        rcnt = cp.zeros((Gb, n), dtype=cp.uint64)
+        ccnt = cp.zeros((Gb, n), dtype=cp.uint64)
+        Ks = cp.asarray(rank_buckets(store, batch, rsum, csum, rcnt, ccnt))
+        sums[:, 1] = rcnt
+        sums[:, 3] = ccnt
+        del rcnt, ccnt
+    sums[:, 0] = rsum
+    sums[:, 2] = csum
+    del rsum, csum, batch
+
+    return kernel_gpu.finish(layout, "finish_scores", (sums, Ks), 2, Gb, order)
 
 
 FINE_TARGET = 16
@@ -836,6 +910,7 @@ def sort_fine(fpos, nf, pool):
 
 BUCKET_TARGET = 2048
 BUCKET_BYTES = 34
+SORT_BYTES = 32
 
 
 def chunk_table(start, nb, total):
@@ -880,7 +955,9 @@ def rank_buckets(store, batch, rsum, csum, rcnt=None, ccnt=None):
     else:
         cnts = bucket_counts(store, batch)
         Ks = np.full(Gb, K, dtype=np.uint64)
-    cap = min(pool_capacity(store, BUCKET_BYTES), 2 ** 32 - 1)
+    # beside the pool: the largest bucket sorted whole (a catch-all, or a fine bucket of ties): its keys, places and permutation
+    largest = max(int(cnts[g, :int(batch.nb[g]) + 2].max(initial=0)) for g in range(Gb))
+    cap = min(pool_capacity(store, BUCKET_BYTES, SORT_BYTES * largest), 2 ** 32 - 1)
     plans = [plan_passes(cnts[g:g + 1, :int(batch.nb[g]) + 2], batch.nb[g:g + 1], cap)[0] for g in range(Gb)]
     size = max([m for pl in plans for _, _, m, _ in pl] + [1])
     keysA = cp.empty(size, dtype=cp.uint64)

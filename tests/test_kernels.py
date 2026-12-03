@@ -406,9 +406,16 @@ def test_gpu_build_falls_back(fixture_steps, memory_gb, monkeypatch):
     assert np.array_equal(want[0], got[0], equal_nan=True) and np.array_equal(want[1], got[1], equal_nan=True)
 
 
-def test_memory_mode_on_card(fixture_steps, monkeypatch):
-    """On the GPU memory mode is chosen when its tiles fit on the card and exact mode's F blocks do not; never on the CPU, never when
-    F fits, and not with HYPERCOM_GPU_MEMORY_MODE=0"""
+def test_pool_limit():
+    """CuPy's pool takes 90 % of a large card and leaves at least 3 GiB of a small one"""
+    GiB = 2 ** 30
+    for total, want in [(16303 << 20, (16303 << 20) - 3 * GiB), (143771 << 20, int(0.9 * (143771 << 20))), (24 * GiB, 21 * GiB)]:
+        assert kernel_gpu.pool_limit(total) == want
+
+
+def test_memory_mode_on_gpu(fixture_steps, monkeypatch):
+    """On the GPU memory mode is chosen when exact mode's F blocks do not fit on the card beside the sweeps' work and the factors still
+    to come, whether its tiles fit or not; never on the CPU, never when F fits, and not with HYPERCOM_GPU_MEMORY_MODE=0"""
     from hypercom import kernel_sweep
     inf_mat, meta = fixture_steps["inf_mat"], fixture_steps["metadata"]
     samples = meta["sample"].astype(object)
@@ -417,13 +424,17 @@ def test_memory_mode_on_card(fixture_steps, monkeypatch):
     f_bytes = 8 * int((sizes ** 2).sum())
     lam_bytes = 384 * int((tiles * (tiles + 1) // 2).sum())
     assert lam_bytes < f_bytes
-    monkeypatch.setattr(kernel_sweep, "RESERVE", 0)
-    monkeypatch.setattr(kernel_sweep, "CHUNK_BYTES", 0)
+    monkeypatch.setattr(inf_mat, "_gpu_factors", None, raising=False)
+    held = kernel_gpu.factor_bytes(inf_mat)
+    assert held > 8 * len(inf_mat.nodes)
+    work = kernel_sweep.work_bytes(sizes) + held
     for budget, backend, want in [(lam_bytes, "gpu", "memory"), (lam_bytes, "auto", "memory"), (lam_bytes, "cpu", "exact"),
-                                  (f_bytes, "gpu", "exact"), (lam_bytes - 1, "gpu", "exact")]:
-        monkeypatch.setattr(kernel_gpu, "gpu_budget", lambda b=budget: b)
+                                  (f_bytes, "gpu", "exact"), (f_bytes - 1, "gpu", "memory"), (lam_bytes - 1, "gpu", "memory")]:
+        monkeypatch.setattr(kernel_gpu, "gpu_budget", lambda b=budget: b + work)
         assert memory.choose_kernel(inf_mat, meta, None, False, backend).type == want
-    monkeypatch.setattr(kernel_gpu, "gpu_budget", lambda: lam_bytes)
+    monkeypatch.setattr(kernel_gpu, "gpu_budget", lambda: f_bytes + work - held)
+    assert memory.choose_kernel(inf_mat, meta, None, False, "gpu").type == "memory"
+    monkeypatch.setattr(kernel_gpu, "gpu_budget", lambda: lam_bytes + work)
     monkeypatch.setenv("HYPERCOM_GPU_MEMORY_MODE", "0")
     assert memory.choose_kernel(inf_mat, meta, None, False, "gpu").type == "exact"
 
@@ -454,6 +465,68 @@ def test_gpu_sweep_vs_cpu(fixture_steps, memory_gb, monkeypatch, host, chunk, po
         assert lay.sweep is not None and lay.sweep.resident == (host == "0") and lay.sweep.pinned == (host == "1")
         assert np.array_equal(want[0], got[0], equal_nan=True) and np.array_equal(want[1], got[1], equal_nan=True)
         assert all(np.array_equal(want_b[k], got_b[k], equal_nan=True) for k in want_b)
+
+
+@needs_gpu
+def test_gpu_store_room(fixture_steps, memory_gb, monkeypatch):
+    """The sweep store stays on the GPU only with work_bytes of room beside it (screening's and ranking's buffers), else it is kept in
+    host memory"""
+    from hypercom import kernel_sweep
+    inf_mat, meta = fixture_steps["inf_mat"], fixture_steps["metadata"]
+    monkeypatch.setattr(kernel_sweep, "_SWEEP", True)
+    for mem in (None, memory_gb):
+        kern = memory.choose_kernel(inf_mat, meta, mem)
+        lay = score.make_layout(inf_mat, meta, 2, kern, "gpu")
+        nbytes = kernel_sweep.store_of(lay).nbytes + kernel_sweep.work_bytes(lay.sizes)
+        for budget, want in [(nbytes, True), (nbytes - 1, False)]:
+            monkeypatch.setattr(kernel_gpu, "gpu_budget", lambda b=budget: b)
+            lay = score.make_layout(inf_mat, meta, 2, kern, "gpu")
+            assert kernel_sweep.store_of(lay).resident == want
+        monkeypatch.undo()
+        monkeypatch.setattr(kernel_sweep, "_SWEEP", True)
+
+
+@needs_gpu
+@pytest.mark.parametrize("where", ["screen_batch", "rank_buckets"])
+def test_gpu_out_of_memory_moves_store(fixture_steps, memory_gb, monkeypatch, where):
+    """When the GPU runs out of memory beside the store, the store moves to host memory and the batch runs again: scores and bounds the
+    CPU's bit for bit; with the store already in host memory, it stops with OUT_OF_MEMORY"""
+    from hypercom import kernel_sweep
+    from hypercom import screen
+    inf_mat, meta = fixture_steps["inf_mat"], fixture_steps["metadata"]
+    ligs, recs = ["Thbs1", "Tgfb1", "Tgfb1"], ["Sdc4", "Tgfbr1", "Tgfbr2"]
+    real = getattr(kernel_sweep, where)
+    for mem in (None, memory_gb):
+        # a fresh Kernel per layout: memory mode keeps the tiles of the layout it first made (CPU tiles take no sweeps)
+        lay_cpu = score.make_layout(inf_mat, meta, 2, memory.choose_kernel(inf_mat, meta, mem), "cpu")
+        want = score.score_grids(inf_mat, lay_cpu, ligs + [None], recs + [None], 2, "cpu")
+        want_b = screen.screen_grids(inf_mat, lay_cpu, ligs, recs, 2, "cpu")
+        monkeypatch.setattr(kernel_sweep, "_SWEEP", True)
+        calls = []
+
+        def once(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                raise kernel_gpu.cp.cuda.memory.OutOfMemoryError(1 << 40, 0, 0)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(kernel_sweep, where, once)
+        lay = score.make_layout(inf_mat, meta, 2, memory.choose_kernel(inf_mat, meta, mem), "gpu")
+        got = score.score_grids(inf_mat, lay, ligs + [None], recs + [None], 2, "gpu")
+        got_b = screen.screen_grids(inf_mat, lay, ligs, recs, 2, "gpu")
+        assert len(calls) >= 1 and not lay.sweep.resident
+        assert np.array_equal(want[0], got[0], equal_nan=True) and np.array_equal(want[1], got[1], equal_nan=True)
+        assert all(np.array_equal(want_b[k], got_b[k], equal_nan=True) for k in want_b)
+
+        def oom(*args, **kwargs):
+            raise kernel_gpu.cp.cuda.memory.OutOfMemoryError(1, 0, 0)
+
+        monkeypatch.setattr(kernel_sweep, "_HOST", True)
+        monkeypatch.setattr(kernel_sweep, "screen_batch", oom)
+        lay = score.make_layout(inf_mat, meta, 2, memory.choose_kernel(inf_mat, meta, mem), "gpu")
+        with pytest.raises(MemoryError, match="too little free memory"):
+            screen.screen_grids(inf_mat, lay, ligs, recs, 2, "gpu")
+        monkeypatch.undo()
 
 
 def test_memory_passes(fixture_steps, memory_gb):

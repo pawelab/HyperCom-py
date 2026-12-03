@@ -1,3 +1,16 @@
+# hypercom 0.2.1
+
+Fixes the GPU running out of memory on large data. The CPU is unchanged. On the GPU, results are byte-identical to 0.2.0's
+memory mode. Where 0.2.0 used exact scoring with its F in host memory, 0.2.1 uses memory mode: same order and p-values, priorities
+within about 1e-8 (`exact_priority=True` scores every pair fully).
+
+* **No more out-of-memory errors on large data on the GPU.** 0.2.0 stopped with CuPy's out-of-memory error at about 58,000 cells
+  and more on a 16 GB card, and at 200,000 cells on an H200. Screening now runs in batches, and GPU memory is sized from what
+  is really free. 60,000 cells now run on a 16 GB card (598 s), and 194,473 cells on one H200 (1 h 46 min).
+* **The GPU uses more of large cards:** up to 90 % of the card and leaves at least 3 GiB free (for example 126 GiB of an H200).
+* **If the card still runs out**, the influence values move to host memory and scoring goes on, slower, with the same results.
+* **Memory mode is used on the GPU whenever exact scoring does not fit on the card**, because it is faster there.
+
 # hypercom 0.2.0
 
 First version of the Python port of the R package HyperCom: the same method and results as R HyperCom 0.3.3.

@@ -21,7 +21,7 @@ Paper: [HyperCom: a hypergraph-based method to infer cell-resolved cell-cell com
 Python 3.10 or newer, on Windows, macOS (Intel or Apple) or Linux:
 
 ```bash
-pip install hypercom --find-links https://github.com/pawelab/HyperCom-py/releases/expanded_assets/v0.2.0
+pip install hypercom --find-links https://github.com/pawelab/HyperCom-py/releases/expanded_assets/v0.2.1
 pip install scanpy        # optional: plots and 10x readers
 ```
 

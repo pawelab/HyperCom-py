@@ -24,7 +24,7 @@ from hypercom.preprocess import generate_lrs_table
 from hypercom.prioritize import prioritize_lr
 from hypercom.score import score_hypercom
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 __all__ = ["Adjacency", "DenseInfluence", "HyperComResult", "Influence", "__version__", "add_scores", "filter_counts",
            "generate_adjacency_matrix", "generate_hyperedges", "generate_inf_mat", "generate_lrs_table", "generate_metadata",

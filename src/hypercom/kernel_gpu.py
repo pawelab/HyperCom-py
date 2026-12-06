@@ -155,6 +155,8 @@ def module():
 
 
 INSTALL = "pip install \"cupy-cuda12x[ctk]\""
+PROBE = ("#include <cupy/complex.cuh>\n#include \"hypercom/keys.h\"\n"
+         "extern \"C\" __global__ void hc_probe(int *x) { x[0] = 1; }\n")
 _status: list = []
 
 
@@ -167,8 +169,9 @@ def first_line(e):
 def check_gpu():
     """(True, "") when the GPU backend can run, else (False, what is missing): CuPy, a CUDA GPU of compute capability 8.0 or newer
     (the kernels' shared memory needs 96 KB a block), and NVIDIA's compiler (NVRTC) with the CUDA headers, as the kernels are built at
-    run time (a tiny kernel compiled to check: without a CUDA toolkit or the pip packages of cupy-cuda12x[ctk], CuPy runs but cannot
-    compile)"""
+    run time (a tiny kernel that includes a CuPy header and a HyperCom one compiled to check: without a CUDA toolkit or the pip
+    packages of cupy-cuda12x[ctk], CuPy runs but cannot compile; under Windows NVRTC cannot open a header whose folder path has a
+    non-ASCII letter, so CuPy's own kernels and HyperCom's then fail, found 2026-12-06)"""
     if cp is None:
         return False, f"CuPy is not installed ({INSTALL})"
     try:
@@ -180,8 +183,13 @@ def check_gpu():
     if cc < 80:
         return False, f"the GPU's compute capability is {cc // 10}.{cc % 10}; the kernels need 8.0 or newer (RTX 30 series, A100 or newer)"
     try:
-        cp.RawKernel("extern \"C\" __global__ void hc_probe(int *x) { x[0] = 1; }", "hc_probe").compile()
+        cp.RawKernel(PROBE, "hc_probe", options=("--std=c++17", "-I" + CUDA_DIR)).compile()
     except Exception as e:
+        folders = [d for d in (os.path.dirname(cp.__file__), CUDA_DIR) if not d.isascii()]
+        if folders and "cannot open source file" in str(e):
+            return False, (f"NVIDIA's compiler cannot open the GPU kernels' header files in {folders[0]}: it cannot read a folder path "
+                           "with letters beyond plain ASCII (accents, umlauts, other alphabets); move the Python environment to a "
+                           "folder whose path has only plain letters, such as C:\\envs")
         return False, (f"CuPy cannot compile the GPU kernels ({first_line(e)}); without a CUDA toolkit, {INSTALL} adds NVIDIA's compiler "
                        "and headers")
 

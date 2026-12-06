@@ -1,3 +1,13 @@
+# hypercom 0.3.3
+
+Fixes the GPU check on Windows when the Python environment's folder path has a letter beyond plain ASCII (such as an accent). Results
+are unchanged. The version number now matches the R package HyperCom 0.3.3, which has the same method and results.
+
+* **A folder path with an accent no longer stops the run.** NVIDIA's compiler cannot open files under such a path on Windows. 0.2.1
+  still reported the GPU as ready; then `backend="auto"` stopped at the first GPU kernel with CuPy's "cannot open source file".
+  Now `hypercom.kernel_gpu.gpu_status()` names the folder and says to move the environment. `backend="auto"` runs on the CPU with
+  that warning, and `backend="gpu"` stops with it.
+
 # hypercom 0.2.1
 
 Fixes the GPU running out of memory on large data. The CPU is unchanged. On the GPU, results are byte-identical to 0.2.0's

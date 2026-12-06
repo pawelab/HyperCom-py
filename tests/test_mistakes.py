@@ -469,6 +469,22 @@ def test_gpu_without_compiler_says_what_to_install(fixture_inputs, want, monkeyp
         run(fixture_inputs, backend="auto")
 
 
+def test_gpu_check_on_a_non_ascii_path(tmp_path, monkeypatch):
+    """The GPU's kernel headers in a folder named with é: under Windows NVRTC cannot open them, so the check says so and names the
+    folder (and "auto" then runs on the CPU) instead of passing and the run failing at its first kernel"""
+    import shutil
+    import sys
+    from hypercom import kernel_gpu
+    if not kernel_gpu.gpu_status()[0]:
+        pytest.skip("no GPU")
+    cuda_dir = str(tmp_path / "cuda_é")
+    shutil.copytree(kernel_gpu.CUDA_DIR, cuda_dir)
+    monkeypatch.setattr(kernel_gpu, "CUDA_DIR", cuda_dir)
+    ok, why = kernel_gpu.check_gpu()
+    assert ok or why.startswith(f"NVIDIA's compiler cannot open the GPU kernels' header files in {cuda_dir}")
+    assert not ok or sys.platform != "win32"
+
+
 def test_gpu_check_when_cupy_missing(monkeypatch):
     from hypercom import kernel_gpu
     monkeypatch.setattr(kernel_gpu, "cp", None)

@@ -1,0 +1,38 @@
+# Publishes a release's wheels and sdist (the files wheels.yml built, tested and put on the GitHub release) to PyPI
+# (https://pypi.org/project/hypercom/) by trusted publishing: PyPI trusts this workflow of pawelab/HyperCom-py, so no token is stored.
+# Runs after the wheels workflow of a v* tag succeeds, or by hand for a release that exists: gh workflow run pypi.yml -f tag=v0.3.3
+name: pypi
+
+on:
+  workflow_run:
+    workflows: [wheels]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "release tag to publish, for example v0.3.3"
+        required: true
+
+jobs:
+  pypi:
+    # a tag push's workflow_run carries the tag as head_branch
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' &&
+       startsWith(github.event.workflow_run.head_branch, 'v'))
+    runs-on: ubuntu-24.04
+    environment:
+      name: pypi
+      url: https://pypi.org/project/hypercom/
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Download the release's wheels and sdist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.workflow_run.head_branch }}
+        run: gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D dist -p '*.whl' -p '*.tar.gz'
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true
